@@ -1,0 +1,683 @@
+import glob
+import ipaddress
+import os
+import re
+import shutil
+import threading
+import time
+import traceback
+import uuid
+from collections import defaultdict, deque
+from urllib.parse import parse_qs, urlparse
+
+from flask import Flask, jsonify, render_template, request, send_file
+
+import yt_dlp
+from yt_dlp.utils import DownloadCancelled
+
+app = Flask(__name__)
+
+DOWNLOAD_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads")
+JOB_TTL_SECONDS = 3600
+MAX_JOBS = int(os.environ.get("MAX_JOBS", "2"))
+MAX_DURATION_SECONDS = int(os.environ.get("MAX_DURATION_SECONDS", "7200"))  # 2 hours
+RATE_LIMIT_MAX_REQUESTS = int(os.environ.get("RATE_LIMIT_MAX_REQUESTS", "10"))
+RATE_LIMIT_WINDOW_SECONDS = int(os.environ.get("RATE_LIMIT_WINDOW_SECONDS", "3600"))
+JOB_ID_RE = re.compile(r"^[a-f0-9]{32}$")
+ALLOWED_HOSTS = {
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+    "www.youtu.be",
+}
+
+jobs = {}
+jobs_lock = threading.Lock()
+rate_limit_hits = defaultdict(deque)
+rate_limit_lock = threading.Lock()
+_cleanup_started = False
+_cleanup_lock = threading.Lock()
+
+
+def now_ts() -> float:
+    return time.time()
+
+
+def is_valid_job_id(job_id: str) -> bool:
+    return bool(JOB_ID_RE.fullmatch(job_id or ""))
+
+
+def get_client_ip() -> str:
+    forwarded = (request.headers.get("X-Forwarded-For") or "").strip()
+    if forwarded:
+        # Use the first IP in X-Forwarded-For
+        candidate = forwarded.split(",")[0].strip()
+    else:
+        candidate = (request.remote_addr or "unknown").strip()
+
+    # Basic sanitation; fall back to raw value if parsing fails
+    try:
+        ipaddress.ip_address(candidate)
+        return candidate
+    except ValueError:
+        return candidate or "unknown"
+
+
+def check_rate_limit(ip: str) -> tuple[bool, int]:
+    """Returns (allowed, retry_after_seconds)."""
+    window = RATE_LIMIT_WINDOW_SECONDS
+    limit = RATE_LIMIT_MAX_REQUESTS
+    now = now_ts()
+    with rate_limit_lock:
+        q = rate_limit_hits[ip]
+        cutoff = now - window
+        while q and q[0] < cutoff:
+            q.popleft()
+        if len(q) >= limit:
+            retry_after = max(1, int(window - (now - q[0])))
+            return False, retry_after
+        q.append(now)
+        return True, 0
+
+
+def normalize_youtube_url(url: str) -> str:
+    """Normalize YouTube URLs to https://www.youtube.com/watch?v=ID when possible.
+    Also restricts host to YouTube domains as an SSRF mitigation.
+    Raises ValueError for invalid/unsupported URLs.
+    """
+    raw = (url or "").strip()
+    if not raw:
+        raise ValueError("URL を入力してください。")
+
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("URL は http:// または https:// で始めてください。")
+
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_HOSTS:
+        raise ValueError("YouTube の URL（youtube.com / youtu.be）のみ対応しています。")
+
+    path = parsed.path or ""
+    query = parse_qs(parsed.query)
+
+    video_id = None
+
+    # youtu.be/<id>
+    if host in ("youtu.be", "www.youtu.be"):
+        parts = [p for p in path.split("/") if p]
+        if parts:
+            video_id = parts[0]
+
+    # /watch?v=<id>
+    if video_id is None and path == "/watch":
+        video_id = (query.get("v") or [None])[0]
+
+    # /shorts/<id>, /embed/<id>, /live/<id>
+    if video_id is None:
+        m = re.match(r"^/(shorts|embed|live)/([^/?#]+)", path)
+        if m:
+            video_id = m.group(2)
+
+    if video_id:
+        video_id = video_id.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{6,20}", video_id):
+            raise ValueError("動画IDをURLから解析できませんでした。YouTubeの動画URLを確認してください。")
+        return f"https://www.youtube.com/watch?v={video_id}"
+
+    # Fallback: allow other YouTube URLs but keep them on YouTube host only.
+    # (This is conservative; most cases are normalized above.)
+    return raw
+
+
+def friendly_error_message(exc: Exception) -> str:
+    msg = str(exc).strip() or exc.__class__.__name__
+    low = msg.lower()
+
+    if isinstance(exc, DownloadCancelled) or "cancelled" in low or "キャンセル" in msg:
+        return "キャンセルされました。"
+
+    patterns = [
+        ("sign in to confirm", "YouTube側の確認が必要です。Cookie（cookies.txt）を更新すると解決する場合があります。"),
+        ("confirm you’re not a bot", "YouTube側のボット確認が必要です。Cookie（cookies.txt）を更新すると解決する場合があります。"),
+        ("private video", "この動画は非公開です。"),
+        ("video unavailable", "動画が見つからないか、利用できません。"),
+        ("this video is unavailable", "動画が見つからないか、利用できません。"),
+        ("members-only", "メンバー限定動画のためダウンロードできません。"),
+        ("join this channel", "メンバー限定動画のためダウンロードできません。"),
+        ("premium", "プレミアム限定コンテンツのためダウンロードできません。"),
+        ("age-restricted", "年齢制限付き動画のためダウンロードできません。Cookie の設定が必要な場合があります。"),
+        ("copyright", "著作権上の理由により利用できない動画です。"),
+        ("removed by the uploader", "投稿者により削除された動画です。"),
+        ("account associated with this video has been terminated", "この動画のアカウントは停止されています。"),
+        ("requested format is not available", "指定された形式が利用できませんでした。別の動画でお試しください。"),
+        ("http error 429", "YouTube から制限されています（429）。時間をおいて再試行してください。"),
+        ("too many requests", "リクエストが多すぎます。時間をおいて再試行してください。"),
+        ("network is unreachable", "ネットワークエラーが発生しました。"),
+        ("timed out", "通信がタイムアウトしました。時間をおいて再試行してください。"),
+        ("unable to download webpage", "動画ページを取得できませんでした。URL を確認してください。"),
+        ("unsupported url", "対応していないURLです。YouTubeの動画URLを入力してください。"),
+        ("no video formats found", "利用可能な動画形式が見つかりませんでした。"),
+    ]
+
+    for needle, friendly in patterns:
+        if needle in low:
+            return friendly
+
+    # 長すぎる内部エラーは少し抑える
+    if len(msg) > 500:
+        msg = msg[:500] + "..."
+    return f"ダウンロードに失敗しました: {msg}"
+
+
+def format_duration(seconds: int | float | None) -> str:
+    if seconds is None:
+        return "-"
+    try:
+        total = int(seconds)
+    except (TypeError, ValueError):
+        return "-"
+    if total < 0:
+        return "-"
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m}:{s:02d}"
+
+
+def get_cookies_opts() -> dict:
+    cookies_path = os.environ.get("COOKIES_PATH")
+    if cookies_path and os.path.isfile(cookies_path):
+        return {"cookiefile": cookies_path}
+    return {}
+
+
+def get_active_job_count() -> int:
+    with jobs_lock:
+        return sum(1 for job in jobs.values() if job["status"] in ("queued", "running"))
+
+
+def make_progress_hook(job_id: str):
+    def hook(data: dict) -> None:
+        with jobs_lock:
+            job = jobs.get(job_id)
+            if not job:
+                return
+            if job.get("cancel_requested"):
+                raise DownloadCancelled("ユーザーによりキャンセルされました。")
+
+            info = data.get("info_dict") or {}
+            title = info.get("title")
+            if title and not job.get("title"):
+                job["title"] = title
+
+            status = data.get("status")
+            if status == "downloading":
+                total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
+                downloaded = data.get("downloaded_bytes") or 0
+                percent = 0.0
+                if total:
+                    percent = (downloaded / total) * 100
+                percent = max(0.0, min(100.0, percent))
+                job["percent"] = round(percent, 1)
+                job["stage"] = "downloading"
+
+                speed = (data.get("_speed_str") or "").strip()
+                eta = (data.get("_eta_str") or "").strip()
+                parts = []
+                if speed:
+                    parts.append(f"速度 {speed}")
+                if eta:
+                    parts.append(f"残り {eta}")
+                job["msg"] = " / ".join(parts) if parts else "ダウンロード中..."
+
+            elif status == "finished":
+                job["percent"] = 100.0
+                job["stage"] = "processing"
+                job["msg"] = "ダウンロード完了。ffmpeg で処理中..."
+
+    return hook
+
+
+def make_postprocessor_hook(job_id: str):
+    def hook(data: dict) -> None:
+        with jobs_lock:
+            job = jobs.get(job_id)
+            if not job:
+                return
+            if job.get("cancel_requested"):
+                raise DownloadCancelled("ユーザーによりキャンセルされました。")
+
+            status = data.get("status")
+            postprocessor = data.get("postprocessor") or "postprocessor"
+            if status == "started":
+                job["stage"] = "processing"
+                job["msg"] = f"後処理中: {postprocessor}"
+            elif status == "finished":
+                job["stage"] = "processing"
+                job["msg"] = f"後処理完了: {postprocessor}"
+
+    return hook
+
+
+def find_downloaded_file(job_dir: str, prepared_filename: str | None, preferred_ext: str) -> str | None:
+    candidates = []
+
+    if prepared_filename:
+        candidates.append(prepared_filename)
+        base, _ = os.path.splitext(prepared_filename)
+        candidates.append(base + "." + preferred_ext)
+        if preferred_ext == "mp4":
+            candidates.extend([base + ".mkv", base + ".webm"])
+        if preferred_ext == "mp3":
+            candidates.extend([base + ".m4a", base + ".webm", base + ".opus"])
+
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+
+    files = [path for path in glob.glob(os.path.join(job_dir, "*")) if os.path.isfile(path)]
+    if not files:
+        return None
+
+    preferred = [path for path in files if path.lower().endswith("." + preferred_ext.lower())]
+    if preferred:
+        return max(preferred, key=os.path.getsize)
+
+    return max(files, key=os.path.getsize)
+
+
+def build_ydl_opts(job_id: str, mode: str, job_dir: str) -> dict:
+    # restrictfilenames を有効化し、タイトルは 120 文字で切る
+    outtmpl = os.path.join(job_dir, "%(title).120s [%(id)s].%(ext)s")
+    opts = {
+        "outtmpl": outtmpl,
+        "restrictfilenames": True,
+        "noplaylist": True,
+        "windowsfilenames": True,
+        "quiet": True,
+        "no_warnings": True,
+        "progress_hooks": [make_progress_hook(job_id)],
+        "postprocessor_hooks": [make_postprocessor_hook(job_id)],
+        "concurrent_fragment_downloads": 1,
+    }
+
+    if mode == "mp3":
+        opts.update(
+            {
+                "format": "bestaudio/best",
+                "final_ext": "mp3",
+                "postprocessors": [
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": "mp3",
+                        "preferredquality": "192",
+                    }
+                ],
+            }
+        )
+    else:
+        opts.update(
+            {
+                "format": "bv*[height<=1080]+ba/b[height<=1080]",
+                "merge_output_format": "mp4",
+                "final_ext": "mp4",
+            }
+        )
+
+    opts.update(get_cookies_opts())
+    return opts
+
+
+def fetch_preview_info(url: str) -> dict:
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+    }
+    ydl_opts.update(get_cookies_opts())
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if not info:
+        raise RuntimeError("動画情報を取得できませんでした。")
+
+    duration = info.get("duration")
+    return {
+        "title": info.get("title") or "",
+        "duration": duration,
+        "duration_text": format_duration(duration),
+        "thumbnail": info.get("thumbnail") or "",
+        "webpage_url": info.get("webpage_url") or url,
+        "uploader": info.get("uploader") or info.get("channel") or "",
+        "filesize_approx": info.get("filesize_approx"),
+        "is_live": bool(info.get("is_live")),
+    }
+
+
+def run_download(job_id: str, url: str, mode: str) -> None:
+    job_dir = os.path.join(DOWNLOAD_ROOT, job_id)
+    os.makedirs(job_dir, exist_ok=True)
+
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            return
+        job["status"] = "running"
+        job["stage"] = "preparing"
+        job["msg"] = "動画情報を確認しています..."
+
+    try:
+        with jobs_lock:
+            job = jobs.get(job_id)
+            if job and job.get("cancel_requested"):
+                raise DownloadCancelled("ユーザーによりキャンセルされました。")
+
+        # 事前に情報取得して、尺制限や基本情報を確認する
+        preview = fetch_preview_info(url)
+        duration = preview.get("duration")
+        if duration and duration > MAX_DURATION_SECONDS:
+            limit_min = MAX_DURATION_SECONDS // 60
+            actual = format_duration(duration)
+            raise ValueError(f"動画が長すぎます（{actual}）。このサーバーでは {limit_min} 分以内の動画のみ対応しています。")
+
+        if preview.get("is_live"):
+            raise ValueError("ライブ配信中の動画はダウンロードできません。")
+
+        with jobs_lock:
+            job = jobs.get(job_id)
+            if not job:
+                return
+            if job.get("cancel_requested"):
+                raise DownloadCancelled("ユーザーによりキャンセルされました。")
+            if preview.get("title"):
+                job["title"] = preview["title"]
+            job["duration_text"] = preview.get("duration_text") or "-"
+            job["thumbnail"] = preview.get("thumbnail") or ""
+            job["msg"] = "ダウンロードを開始しています..."
+
+        ydl_opts = build_ydl_opts(job_id, mode, job_dir)
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            with jobs_lock:
+                job = jobs.get(job_id)
+                if job and job.get("cancel_requested"):
+                    raise DownloadCancelled("ユーザーによりキャンセルされました。")
+            info = ydl.extract_info(url, download=True)
+            if not info:
+                raise RuntimeError("動画情報を取得できませんでした。")
+
+            title = info.get("title") or preview.get("title") or ""
+            prepared_filename = ydl.prepare_filename(info)
+            preferred_ext = "mp3" if mode == "mp3" else "mp4"
+            final_path = find_downloaded_file(job_dir, prepared_filename, preferred_ext)
+
+        if not final_path or not os.path.exists(final_path):
+            raise RuntimeError("ダウンロード後のファイルが見つかりませんでした。")
+
+        with jobs_lock:
+            job = jobs.get(job_id)
+            if not job:
+                return
+            if job.get("cancel_requested"):
+                # キャンセルが後から立った場合は成果物を残さない
+                job["status"] = "cancelled"
+                job["stage"] = "cancelled"
+                job["msg"] = "キャンセルされました。"
+                job["filepath"] = None
+                job["filename"] = None
+            else:
+                job["status"] = "done"
+                job["percent"] = 100.0
+                job["stage"] = "done"
+                job["title"] = title or os.path.splitext(os.path.basename(final_path))[0]
+                job["msg"] = "完了しました。"
+                job["filename"] = os.path.basename(final_path)
+                job["filepath"] = final_path
+
+        # キャンセル済みならファイルを掃除
+        with jobs_lock:
+            job = jobs.get(job_id)
+            cancelled = bool(job and job.get("status") == "cancelled")
+        if cancelled and os.path.isdir(job_dir):
+            shutil.rmtree(job_dir, ignore_errors=True)
+
+    except Exception as exc:
+        traceback.print_exc()
+        is_cancel = isinstance(exc, DownloadCancelled) or "キャンセル" in str(exc)
+        message = "キャンセルされました。" if is_cancel else friendly_error_message(exc)
+        with jobs_lock:
+            job = jobs.get(job_id)
+            if not job:
+                return
+            job["status"] = "cancelled" if is_cancel else "error"
+            job["stage"] = "cancelled" if is_cancel else "error"
+            job["msg"] = message
+            if job.get("percent") is None:
+                job["percent"] = 0
+            job["filepath"] = None
+            job["filename"] = None
+        # 失敗/キャンセル時は作業ディレクトリを掃除
+        if os.path.isdir(job_dir):
+            shutil.rmtree(job_dir, ignore_errors=True)
+
+
+def cleanup_worker() -> None:
+    while True:
+        try:
+            cutoff = now_ts() - JOB_TTL_SECONDS
+
+            with jobs_lock:
+                expired_ids = [
+                    job_id
+                    for job_id, job in jobs.items()
+                    if job.get("created_at", 0) < cutoff
+                ]
+
+            for job_id in expired_ids:
+                job_dir = os.path.join(DOWNLOAD_ROOT, job_id)
+                if os.path.isdir(job_dir):
+                    shutil.rmtree(job_dir, ignore_errors=True)
+                with jobs_lock:
+                    jobs.pop(job_id, None)
+
+            if os.path.isdir(DOWNLOAD_ROOT):
+                for name in os.listdir(DOWNLOAD_ROOT):
+                    path = os.path.join(DOWNLOAD_ROOT, name)
+                    if not os.path.isdir(path):
+                        continue
+                    try:
+                        mtime = os.path.getmtime(path)
+                    except OSError:
+                        continue
+                    if mtime < cutoff:
+                        shutil.rmtree(path, ignore_errors=True)
+                        # 対応するジョブが残っていれば削除
+                        if is_valid_job_id(name):
+                            with jobs_lock:
+                                jobs.pop(name, None)
+        except Exception:
+            traceback.print_exc()
+
+        time.sleep(300)
+
+
+def start_background_workers() -> None:
+    global _cleanup_started
+    with _cleanup_lock:
+        if _cleanup_started:
+            return
+        _cleanup_started = True
+
+    os.makedirs(DOWNLOAD_ROOT, exist_ok=True)
+    thread = threading.Thread(target=cleanup_worker, daemon=True, name="cleanup-worker")
+    thread.start()
+
+
+@app.get("/")
+def index():
+    return render_template("index.html")
+
+
+@app.post("/api/preview")
+def api_preview():
+    ip = get_client_ip()
+    allowed, retry_after = check_rate_limit(ip)
+    if not allowed:
+        return jsonify({"error": f"リクエストが多すぎます。{retry_after}秒ほど待ってから再試行してください。"}), 429
+
+    data = request.get_json(silent=True) or {}
+    raw_url = (data.get("url") or "").strip()
+    try:
+        url = normalize_youtube_url(raw_url)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+    try:
+        info = fetch_preview_info(url)
+        duration = info.get("duration")
+        warning = None
+        if duration and duration > MAX_DURATION_SECONDS:
+            warning = f"動画が長いためダウンロードできません（上限 {MAX_DURATION_SECONDS // 60} 分）。"
+        elif duration and duration > 1800:
+            warning = "30分を超える動画です。時間がかかる場合があります。"
+        if info.get("is_live"):
+            warning = "ライブ配信中の動画はダウンロードできません。"
+
+        return jsonify(
+            {
+                "ok": True,
+                "normalized_url": url,
+                "title": info.get("title") or "",
+                "duration": duration,
+                "duration_text": info.get("duration_text") or "-",
+                "thumbnail": info.get("thumbnail") or "",
+                "uploader": info.get("uploader") or "",
+                "filesize_approx": info.get("filesize_approx"),
+                "warning": warning,
+            }
+        )
+    except Exception as exc:
+        traceback.print_exc()
+        return jsonify({"error": friendly_error_message(exc)}), 400
+
+
+@app.post("/api/download")
+def api_download():
+    ip = get_client_ip()
+    allowed, retry_after = check_rate_limit(ip)
+    if not allowed:
+        return jsonify({"error": f"リクエストが多すぎます。{retry_after}秒ほど待ってから再試行してください。"}), 429
+
+    data = request.get_json(silent=True) or {}
+    raw_url = (data.get("url") or "").strip()
+    mode = (data.get("mode") or "mp4").strip().lower()
+    if mode not in ("mp4", "mp3"):
+        return jsonify({"error": "mode は mp4 または mp3 を指定してください。"}), 400
+
+    try:
+        url = normalize_youtube_url(raw_url)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+
+    with jobs_lock:
+        active = sum(1 for job in jobs.values() if job["status"] in ("queued", "running"))
+        if active >= MAX_JOBS:
+            return jsonify({"error": "同時実行数の上限に達しました。しばらくしてから再試行してください。"}), 429
+
+        job_id = uuid.uuid4().hex
+        jobs[job_id] = {
+            "id": job_id,
+            "url": url,
+            "mode": mode,
+            "status": "queued",
+            "percent": 0,
+            "stage": "queued",
+            "title": "",
+            "msg": "キューに追加しました。",
+            "filename": None,
+            "filepath": None,
+            "created_at": now_ts(),
+            "cancel_requested": False,
+            "duration_text": "-",
+            "thumbnail": "",
+        }
+
+    thread = threading.Thread(target=run_download, args=(job_id, url, mode), daemon=True)
+    thread.start()
+    return jsonify({"job_id": job_id})
+
+
+@app.post("/api/cancel/<job_id>")
+def api_cancel(job_id: str):
+    if not is_valid_job_id(job_id):
+        return jsonify({"error": "ジョブが見つかりません。"}), 404
+
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            return jsonify({"error": "ジョブが見つかりません。"}), 404
+        if job["status"] in ("done", "error", "cancelled"):
+            return jsonify({"ok": True, "status": job["status"], "msg": "すでに終了しています。"})
+        job["cancel_requested"] = True
+        job["msg"] = "キャンセル要求を受け付けました。停止中..."
+        # queued の場合はすぐ cancelled にする
+        if job["status"] == "queued":
+            job["status"] = "cancelled"
+            job["stage"] = "cancelled"
+            job["msg"] = "キャンセルされました。"
+
+    return jsonify({"ok": True, "status": "cancelling"})
+
+
+@app.get("/api/status/<job_id>")
+def api_status(job_id: str):
+    if not is_valid_job_id(job_id):
+        return jsonify({"error": "ジョブが見つかりません。"}), 404
+
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            return jsonify({"error": "ジョブが見つかりません。"}), 404
+
+        return jsonify(
+            {
+                "status": job["status"],
+                "percent": job["percent"],
+                "stage": job["stage"],
+                "title": job["title"],
+                "msg": job["msg"],
+                "mode": job.get("mode", "mp4"),
+                "duration_text": job.get("duration_text", "-"),
+                "thumbnail": job.get("thumbnail", ""),
+            }
+        )
+
+
+@app.get("/api/file/<job_id>")
+def api_file(job_id: str):
+    if not is_valid_job_id(job_id):
+        return jsonify({"error": "ジョブが見つかりません。"}), 404
+
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            return jsonify({"error": "ジョブが見つかりません。"}), 404
+        if job["status"] != "done" or not job.get("filepath"):
+            return jsonify({"error": "ファイルはまだ準備できていません。"}), 400
+        filepath = job["filepath"]
+        filename = job.get("filename") or "download"
+
+    if not os.path.isfile(filepath):
+        return jsonify({"error": "ファイルが見つかりません。"}), 404
+
+    return send_file(filepath, as_attachment=True, download_name=filename)
+
+
+start_background_workers()
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8000"))
+    app.run(host="0.0.0.0", port=port, threaded=True)

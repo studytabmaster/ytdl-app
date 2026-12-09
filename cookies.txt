@@ -1,0 +1,11 @@
+# Netscape HTTP Cookie File
+# https://curl.haxx.se/rfc/cookie_spec.html
+# This is a generated file! Do not edit.
+
+.youtube.com	TRUE	/	TRUE	1831379319	PREF	tz=Etc.GMT-9&f4=4000000
+.youtube.com	TRUE	/	TRUE	1796821115	GPS	1
+.youtube.com	TRUE	/	TRUE	0	YSC	zvbXnNdwNVs
+.youtube.com	TRUE	/	TRUE	1812371315	VISITOR_INFO1_LIVE	0qYkPT3ZECo
+.youtube.com	TRUE	/	TRUE	1812371315	VISITOR_PRIVACY_METADATA	CgJKUBIEGgAgDA%3D%3D
+.youtube.com	TRUE	/	TRUE	1812353529	__Secure-YNID	CtsBCAUSjQEBDB6PDJzTnt7JULj2FvW_hFdr0es7VVr6DnJkMBieZhCvqQT_nnlTvJTsxzyWMilgBdt778_QWzMGeRXnGxpZrk4TRYm4FDKGZJtvgH_o-u6Mll1ri-tFr4vjW6CSRipgbTZxr6-mivn1G2foCEvRZDYoMaU65Gqw5YIGM5k27NGWwHvXPr6OY04KzLIoBTJFARxY9WpnBVYa6CK7uUQJ_cZA4lZYUz0h82A3cQWluVqWWKnDkmZdmOtrmmTbGW2cyZn-DDNW2ysG5h5sK75rV_ujPe0E
+.youtube.com	TRUE	/	TRUE	1812353530	__Secure-ROLLOUT_TOKEN	COL4lrzCwoatEBCL3suo58WYAxi90_Oo58WYAw%3D%3D

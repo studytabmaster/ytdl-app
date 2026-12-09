@@ -39,6 +39,8 @@ rate_limit_hits = defaultdict(deque)
 rate_limit_lock = threading.Lock()
 _cleanup_started = False
 _cleanup_lock = threading.Lock()
+_cookie_logged = False
+_cookie_log_lock = threading.Lock()
 
 
 def now_ts() -> float:
@@ -138,9 +140,19 @@ def friendly_error_message(exc: Exception) -> str:
     if isinstance(exc, DownloadCancelled) or "cancelled" in low or "キャンセル" in msg:
         return "キャンセルされました。"
 
+    if "sign in to confirm" in low or ("confirm you" in low and "not a bot" in low):
+        if get_cookies_opts():
+            return (
+                "YouTube側のBOT確認でブロックされました。Cookieは読み込まれていますが、"
+                "RenderのIPアドレスが原因の可能性があります。"
+                "環境変数 YTDLP_PLAYER_CLIENT に web_safari などを設定して再デプロイすると改善する場合があります。"
+            )
+        return (
+            "Cookieが読み込まれていません。Renderの Secret Files に cookies.txt を追加し、"
+            "環境変数 COOKIES_PATH=/etc/secrets/cookies.txt を設定してください。"
+        )
+
     patterns = [
-        ("sign in to confirm", "YouTube側の確認が必要です。Cookie（cookies.txt）を更新すると解決する場合があります。"),
-        ("confirm you’re not a bot", "YouTube側のボット確認が必要です。Cookie（cookies.txt）を更新すると解決する場合があります。"),
         ("private video", "この動画は非公開です。"),
         ("video unavailable", "動画が見つからないか、利用できません。"),
         ("this video is unavailable", "動画が見つからないか、利用できません。"),
@@ -188,10 +200,27 @@ def format_duration(seconds: int | float | None) -> str:
 
 
 def get_cookies_opts() -> dict:
+    global _cookie_logged
     cookies_path = os.environ.get("COOKIES_PATH")
-    if cookies_path and os.path.isfile(cookies_path):
-        return {"cookiefile": cookies_path}
-    return {}
+    exists = bool(cookies_path and os.path.isfile(cookies_path))
+
+    if not _cookie_logged:
+        with _cookie_log_lock:
+            if not _cookie_logged:
+                if exists:
+                    print(f"[cookies] using cookie file: {cookies_path}", flush=True)
+                else:
+                    print(f"[cookies] cookie file not found (COOKIES_PATH={cookies_path!r})", flush=True)
+                _cookie_logged = True
+
+    return {"cookiefile": cookies_path} if exists else {}
+
+
+def get_youtube_opts() -> dict:
+    client = (os.environ.get("YTDLP_PLAYER_CLIENT") or "").strip()
+    if not client:
+        return {}
+    return {"extractor_args": {"youtube": {"player_client": [client]}}}
 
 
 def get_active_job_count() -> int:
@@ -328,6 +357,7 @@ def build_ydl_opts(job_id: str, mode: str, job_dir: str) -> dict:
         )
 
     opts.update(get_cookies_opts())
+    opts.update(get_youtube_opts())
     return opts
 
 
@@ -339,6 +369,7 @@ def fetch_preview_info(url: str) -> dict:
         "skip_download": True,
     }
     ydl_opts.update(get_cookies_opts())
+    ydl_opts.update(get_youtube_opts())
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
     if not info:

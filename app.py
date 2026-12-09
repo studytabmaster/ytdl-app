@@ -515,6 +515,13 @@ def start_background_workers() -> None:
     thread.start()
 
 
+@app.before_request
+def ensure_workers_started() -> None:
+    # Start the cleanup thread lazily so the HTTP server can bind its port
+    # immediately on platforms such as Render.
+    start_background_workers()
+
+
 @app.get("/")
 def index():
     return render_template("index.html")

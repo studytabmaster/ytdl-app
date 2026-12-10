@@ -18,12 +18,29 @@ from yt_dlp.utils import DownloadCancelled
 
 app = Flask(__name__)
 
+
+def env_int(name: str, default: int, minimum: int = 0, maximum: int | None = None) -> int:
+    """Read an integer environment variable without crashing on bad input."""
+    try:
+        value = int((os.environ.get(name) or str(default)).strip())
+    except ValueError:
+        value = default
+    value = max(minimum, value)
+    if maximum is not None:
+        value = min(maximum, value)
+    return value
+
+
 DOWNLOAD_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads")
 JOB_TTL_SECONDS = 3600
-MAX_JOBS = int(os.environ.get("MAX_JOBS", "2"))
-MAX_DURATION_SECONDS = int(os.environ.get("MAX_DURATION_SECONDS", "7200"))  # 2 hours
-RATE_LIMIT_MAX_REQUESTS = int(os.environ.get("RATE_LIMIT_MAX_REQUESTS", "10"))
-RATE_LIMIT_WINDOW_SECONDS = int(os.environ.get("RATE_LIMIT_WINDOW_SECONDS", "3600"))
+MAX_JOBS = env_int("MAX_JOBS", 2, 1, 8)
+MAX_DURATION_SECONDS = env_int("MAX_DURATION_SECONDS", 7200, 60)  # 2 hours
+RATE_LIMIT_MAX_REQUESTS = env_int("RATE_LIMIT_MAX_REQUESTS", 10, 1)
+RATE_LIMIT_WINDOW_SECONDS = env_int("RATE_LIMIT_WINDOW_SECONDS", 3600, 1)
+CONCURRENT_FRAGMENTS = env_int("YTDLP_CONCURRENT_FRAGMENTS", 4, 1, 16)
+ARIA2_CONNECTIONS = env_int("YTDLP_ARIA2_CONNECTIONS", 8, 1, 16)
+PREVIEW_CACHE_TTL_SECONDS = env_int("PREVIEW_CACHE_TTL_SECONDS", 600, 0)
+PREVIEW_CACHE_MAX_ENTRIES = env_int("PREVIEW_CACHE_MAX_ENTRIES", 8, 1, 32)
 JOB_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 ALLOWED_HOSTS = {
     "youtube.com",
@@ -44,6 +61,10 @@ _cookie_logged = False
 _cookie_log_lock = threading.Lock()
 _proxy_logged = False
 _proxy_log_lock = threading.Lock()
+_downloader_logged = False
+_downloader_log_lock = threading.Lock()
+_preview_cache: dict[str, dict] = {}
+_preview_cache_lock = threading.Lock()
 
 
 def now_ts() -> float:
@@ -438,6 +459,77 @@ def get_proxy_opts() -> dict:
     return {"proxy": proxy}
 
 
+def get_downloader_opts() -> dict:
+    """Optionally use aria2c with multiple connections.
+
+    yt-dlp's internal downloader is faster for normal YouTube DASH files in
+    most environments, so aria2c is opt-in. It can help when a single
+    connection is throttled: set YTDLP_EXTERNAL_DOWNLOADER=aria2.
+    """
+    global _downloader_logged
+    mode = (os.environ.get("YTDLP_EXTERNAL_DOWNLOADER") or "off").strip().lower()
+    if mode not in {"1", "true", "yes", "on", "aria2", "aria2c", "auto"}:
+        return {}
+
+    exe = shutil.which("aria2c")
+    if not exe:
+        if not _downloader_logged:
+            print("[downloader] aria2c was requested but was not found on PATH", flush=True)
+            _downloader_logged = True
+        return {}
+
+    if not _downloader_logged:
+        with _downloader_log_lock:
+            if not _downloader_logged:
+                print(
+                    f"[downloader] aria2c enabled ({ARIA2_CONNECTIONS} connections per file)",
+                    flush=True,
+                )
+                _downloader_logged = True
+
+    return {
+        "external_downloader": {"default": "aria2c"},
+        "external_downloader_args": {
+            "aria2c": [
+                f"--max-connection-per-server={ARIA2_CONNECTIONS}",
+                f"--split={ARIA2_CONNECTIONS}",
+                "--min-split-size=1M",
+            ]
+        },
+    }
+
+
+def get_cached_preview(url: str) -> dict | None:
+    """Return a cached preview entry, or None when it is missing/expired."""
+    if PREVIEW_CACHE_TTL_SECONDS <= 0:
+        return None
+    with _preview_cache_lock:
+        entry = _preview_cache.get(url)
+        if not entry:
+            return None
+        if now_ts() - entry["ts"] > PREVIEW_CACHE_TTL_SECONDS:
+            _preview_cache.pop(url, None)
+            return None
+        return entry
+
+
+def store_preview_cache(url: str, info: dict, client_used: str, data: dict) -> None:
+    """Cache the extracted info so the download can start without re-extracting."""
+    if PREVIEW_CACHE_TTL_SECONDS <= 0:
+        return
+    entry = {
+        "ts": now_ts(),
+        "info": info,
+        "client_used": client_used,
+        "data": dict(data),
+    }
+    with _preview_cache_lock:
+        _preview_cache[url] = entry
+        while len(_preview_cache) > PREVIEW_CACHE_MAX_ENTRIES:
+            oldest = min(_preview_cache, key=lambda key: _preview_cache[key]["ts"])
+            _preview_cache.pop(oldest, None)
+
+
 def get_active_job_count() -> int:
     with jobs_lock:
         return sum(1 for job in jobs.values() if job["status"] in ("queued", "running"))
@@ -545,7 +637,10 @@ def build_ydl_opts(job_id: str, mode: str, job_dir: str, client: str | None = No
         "no_warnings": True,
         "progress_hooks": [make_progress_hook(job_id)],
         "postprocessor_hooks": [make_postprocessor_hook(job_id)],
-        "concurrent_fragment_downloads": 1,
+        "concurrent_fragment_downloads": CONCURRENT_FRAGMENTS,
+        "retries": 10,
+        "fragment_retries": 10,
+        "socket_timeout": 30,
     }
 
     if mode == "mp3":
@@ -576,10 +671,21 @@ def build_ydl_opts(job_id: str, mode: str, job_dir: str, client: str | None = No
     opts.update(get_js_opts())
     opts.update(get_ffmpeg_opts())
     opts.update(get_proxy_opts())
+    opts.update(get_downloader_opts())
     return opts
 
 
-def fetch_preview_info(url: str, cookie_dir: str | None = None, client: str | None = None) -> dict:
+def fetch_preview_info(
+    url: str,
+    cookie_dir: str | None = None,
+    client: str | None = None,
+    use_cache: bool = True,
+) -> dict:
+    if use_cache:
+        cached = get_cached_preview(url)
+        if cached:
+            return dict(cached["data"])
+
     if client is None:
         client = get_configured_client()
 
@@ -631,7 +737,7 @@ def fetch_preview_info(url: str, cookie_dir: str | None = None, client: str | No
         raise RuntimeError("動画情報を取得できませんでした。")
 
     duration = info.get("duration")
-    return {
+    data = {
         "title": info.get("title") or "",
         "duration": duration,
         "duration_text": format_duration(duration),
@@ -642,6 +748,8 @@ def fetch_preview_info(url: str, cookie_dir: str | None = None, client: str | No
         "is_live": bool(info.get("is_live")),
         "client_used": client_used,
     }
+    store_preview_cache(url, info, client_used, data)
+    return data
 
 
 def run_download(job_id: str, url: str, mode: str) -> None:
@@ -662,8 +770,15 @@ def run_download(job_id: str, url: str, mode: str) -> None:
             if job and job.get("cancel_requested"):
                 raise DownloadCancelled("ユーザーによりキャンセルされました。")
 
-        # 事前に情報取得して、尺制限や基本情報を確認する
-        preview = fetch_preview_info(url, job_dir)
+        # 事前に情報取得して、尺制限や基本情報を確認する。
+        # プレビュー済みならキャッシュを使い、抽出を丸ごと省略する。
+        cached_entry = get_cached_preview(url)
+        if cached_entry:
+            preview = dict(cached_entry["data"])
+            print("[preview] cache hit; skipping metadata extraction", flush=True)
+        else:
+            preview = fetch_preview_info(url, job_dir)
+            cached_entry = get_cached_preview(url)
         duration = preview.get("duration")
         if duration and duration > MAX_DURATION_SECONDS:
             limit_min = MAX_DURATION_SECONDS // 60
@@ -686,12 +801,26 @@ def run_download(job_id: str, url: str, mode: str) -> None:
             job["msg"] = "ダウンロードを開始しています..."
 
         ydl_opts = build_ydl_opts(job_id, mode, job_dir, client=preview.get("client_used", ""))
+        cached_info = (cached_entry or {}).get("info")
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             with jobs_lock:
                 job = jobs.get(job_id)
                 if job and job.get("cancel_requested"):
                     raise DownloadCancelled("ユーザーによりキャンセルされました。")
-            info = ydl.extract_info(url, download=True)
+            if cached_info:
+                # プレビューで取得済みの情報を再利用して、開始までの待ち時間を短縮する。
+                # URL が失効していた場合などは、通常の抽出へフォールバックする。
+                try:
+                    info = ydl.process_ie_result(ydl.sanitize_info(cached_info, True), download=True)
+                    print("[ytdlp] download started from cached video info", flush=True)
+                except Exception as cache_exc:
+                    print(
+                        f"[ytdlp] cached video info failed; re-extracting from URL: {cache_exc}",
+                        flush=True,
+                    )
+                    info = ydl.extract_info(url, download=True)
+            else:
+                info = ydl.extract_info(url, download=True)
             if not info:
                 raise RuntimeError("動画情報を取得できませんでした。")
 

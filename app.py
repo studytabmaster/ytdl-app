@@ -1,4 +1,6 @@
 import glob
+import importlib.metadata
+import io
 import ipaddress
 import os
 import re
@@ -7,6 +9,7 @@ import tempfile
 import threading
 import time
 import traceback
+import urllib.request
 import uuid
 from collections import defaultdict, deque
 from urllib.parse import parse_qs, urlparse
@@ -41,6 +44,10 @@ CONCURRENT_FRAGMENTS = env_int("YTDLP_CONCURRENT_FRAGMENTS", 4, 1, 16)
 ARIA2_CONNECTIONS = env_int("YTDLP_ARIA2_CONNECTIONS", 8, 1, 16)
 PREVIEW_CACHE_TTL_SECONDS = env_int("PREVIEW_CACHE_TTL_SECONDS", 600, 0)
 PREVIEW_CACHE_MAX_ENTRIES = env_int("PREVIEW_CACHE_MAX_ENTRIES", 8, 1, 32)
+QUALITY_HEIGHTS = {"360", "720", "1080"}
+DEFAULT_HEIGHT = "1080"
+AUDIO_BITRATES = {"128", "192", "320"}
+DEFAULT_AUDIO_BITRATE = "192"
 JOB_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 ALLOWED_HOSTS = {
     "youtube.com",
@@ -179,9 +186,11 @@ def friendly_error_message(exc: Exception) -> str:
             )
         return (
             "YouTube側のBOT確認でブロックされました。Cookieはログイン済みですが、"
-            "RenderのIPアドレスが原因の可能性があります。"
-            "環境変数 YTDLP_PLAYER_CLIENT を削除（未設定）にして再デプロイしても改善しない場合は、"
-            "住宅用プロキシまたはローカル実行が必要です。"
+            "データセンター（Render）のIPアドレスが原因の可能性が高いです。"
+            "環境変数 YTDLP_PLAYER_CLIENT を削除しても改善しない場合は、"
+            "YTDLP_PLAYER_CLIENT=web_embedded を試してください。"
+            "それでもだめな場合は、住宅用プロキシ（YTDLP_PROXY）またはローカル実行が必要です。"
+            "状態は /api/diagnostics で確認できます。"
         )
 
     patterns = [
@@ -354,31 +363,68 @@ COOKIE_UNSUPPORTED_CLIENTS = {
     "visionos",
 }
 
+# データセンター IP（Render など）は BOT 判定されやすいため、既定クライアントで
+# 失敗したら Cookie 対応クライアントへ自動で切り替える。
+# web_embedded は PO Token 不要で、埋め込み可能な動画の多くを取得できる。
+DEFAULT_FALLBACK_CLIENTS = ["web_embedded", "mweb", "web_safari"]
+
+
+def env_list(name: str, default: list[str]) -> list[str]:
+    raw = os.environ.get(name)
+    if raw is None:
+        return list(default)
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+FALLBACK_CLIENTS = env_list("YTDLP_FALLBACK_CLIENTS", DEFAULT_FALLBACK_CLIENTS)
+MAX_CLIENT_ATTEMPTS = env_int("YTDLP_MAX_CLIENT_ATTEMPTS", 4, 1, 8)
+
+
+def split_clients(value: str | None) -> list[str]:
+    clients = [item.strip() for item in (value or "").split(",")]
+    return [item for item in clients if item and item.lower() not in DEFAULT_CLIENT_VALUES]
+
 
 def get_configured_client() -> str:
-    client = (os.environ.get("YTDLP_PLAYER_CLIENT") or "").strip()
-    if client.lower() in DEFAULT_CLIENT_VALUES:
+    """Return YTDLP_PLAYER_CLIENT (comma-separated values are allowed)."""
+    clients = split_clients(os.environ.get("YTDLP_PLAYER_CLIENT"))
+    if not clients:
         return ""
-    if client.lower() in COOKIE_UNSUPPORTED_CLIENTS:
-        exists, logged_in = cookie_file_status()
-        if logged_in:
+    _, logged_in = cookie_file_status()
+    if logged_in:
+        blocked = [client for client in clients if client.lower() in COOKIE_UNSUPPORTED_CLIENTS]
+        if blocked:
             print(
-                f"[ytdlp] ignoring YTDLP_PLAYER_CLIENT={client!r} "
-                "because login cookies are configured and this client does not support cookies",
+                f"[ytdlp] ignoring player_client={','.join(blocked)!r} "
+                "because login cookies are configured and these clients do not support cookies",
                 flush=True,
             )
-            return ""
-    return client
+            clients = [client for client in clients if client.lower() not in COOKIE_UNSUPPORTED_CLIENTS]
+    return ",".join(clients)
 
 
 def get_youtube_opts(client: str | None = None) -> dict:
     if client is None:
         client = get_configured_client()
-    client = (client or "").strip()
+    clients = split_clients(client)
     youtube_args = {"formats": ["missing_pot"]}
-    if client.lower() not in DEFAULT_CLIENT_VALUES:
-        youtube_args["player_client"] = [client]
+    if clients:
+        youtube_args["player_client"] = clients
     return {"extractor_args": {"youtube": youtube_args}}
+
+
+def get_client_attempts() -> list[str]:
+    """Clients to try in order. An empty string means yt-dlp's default."""
+    attempts: list[str] = []
+    configured = get_configured_client()
+    if configured:
+        attempts.append(configured)
+    attempts.append("")
+    for client in FALLBACK_CLIENTS:
+        if client not in attempts and client.lower() not in DEFAULT_CLIENT_VALUES:
+            attempts.append(client)
+    # 設定済みクライアントとデフォルトは必ず試し、総当たりは最大件数で制限する。
+    return attempts[:MAX_CLIENT_ATTEMPTS]
 
 
 def get_js_opts() -> dict:
@@ -618,14 +664,33 @@ def find_downloaded_file(job_dir: str, prepared_filename: str | None, preferred_
     if not files:
         return None
 
-    preferred = [path for path in files if path.lower().endswith("." + preferred_ext.lower())]
+    # 字幕やサムネイルなどの副産物を配信対象にしない（メディアのみ）
+    media_exts = {".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".opus", ".ogg", ".wav"}
+    media_files = [path for path in files if os.path.splitext(path)[1].lower() in media_exts]
+    if not media_files:
+        return None
+
+    preferred = [path for path in media_files if path.lower().endswith("." + preferred_ext.lower())]
     if preferred:
         return max(preferred, key=os.path.getsize)
 
-    return max(files, key=os.path.getsize)
+    return max(media_files, key=os.path.getsize)
 
 
-def build_ydl_opts(job_id: str, mode: str, job_dir: str, client: str | None = None) -> dict:
+def build_ydl_opts(
+    job_id: str,
+    mode: str,
+    job_dir: str,
+    client: str | None = None,
+    height: str = DEFAULT_HEIGHT,
+    audio_bitrate: str = DEFAULT_AUDIO_BITRATE,
+    subtitles: bool = False,
+) -> dict:
+    if height not in QUALITY_HEIGHTS:
+        height = DEFAULT_HEIGHT
+    if audio_bitrate not in AUDIO_BITRATES:
+        audio_bitrate = DEFAULT_AUDIO_BITRATE
+
     # restrictfilenames を有効化し、タイトルは 120 文字で切る
     outtmpl = os.path.join(job_dir, "%(title).120s [%(id)s].%(ext)s")
     opts = {
@@ -648,23 +713,48 @@ def build_ydl_opts(job_id: str, mode: str, job_dir: str, client: str | None = No
             {
                 "format": "bestaudio/best",
                 "final_ext": "mp3",
+                "writethumbnail": True,
                 "postprocessors": [
                     {
                         "key": "FFmpegExtractAudio",
                         "preferredcodec": "mp3",
-                        "preferredquality": "192",
-                    }
+                        "preferredquality": audio_bitrate,
+                    },
+                    {
+                        "key": "FFmpegMetadata",
+                        "add_metadata": True,
+                    },
+                    {
+                        "key": "EmbedThumbnail",
+                        "already_have_thumbnail": False,
+                    },
                 ],
             }
         )
     else:
         opts.update(
             {
-                "format": "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b/best",
+                "format": f"bv*[height<={height}]+ba/b[height<={height}]/bv*+ba/b/best",
                 "merge_output_format": "mp4",
                 "final_ext": "mp4",
             }
         )
+        if subtitles:
+            # 再エンコードせず、ソフト字幕として MP4 に埋め込む
+            opts.update(
+                {
+                    "writesubtitles": True,
+                    "writeautomaticsub": True,
+                    "subtitleslangs": ["ja", "ja-orig", "en"],
+                    "subtitlesformat": "srt/best",
+                    "postprocessors": [
+                        {
+                            "key": "FFmpegEmbedSubtitle",
+                            "already_have_subtitle": False,
+                        }
+                    ],
+                }
+            )
 
     opts.update(get_cookies_opts(job_dir))
     opts.update(get_youtube_opts(client))
@@ -687,18 +777,19 @@ def fetch_preview_info(
             return dict(cached["data"])
 
     if client is None:
-        client = get_configured_client()
+        attempts = get_client_attempts()
+    else:
+        attempts = split_clients(client)
+        for candidate in get_client_attempts():
+            if candidate not in attempts:
+                attempts.append(candidate)
+        attempts = attempts[:MAX_CLIENT_ATTEMPTS]
 
     cookie_opts = get_cookies_opts(cookie_dir)
     proxy_opts = get_proxy_opts()
-    attempts = [client]
-    if client:
-        # Some player clients (e.g. web_safari) can return storyboards only.
-        # Fall back to yt-dlp's default client selection instead of failing.
-        attempts.append("")
 
     info = None
-    client_used = client
+    client_used = attempts[0] if attempts else ""
     try:
         for index, current in enumerate(attempts):
             ydl_opts = {
@@ -718,9 +809,12 @@ def fetch_preview_info(
                 client_used = current
                 break
             except Exception as exc:
-                if index == 0 and client and should_retry_with_default(exc):
+                is_last = index >= len(attempts) - 1
+                if not is_last and should_retry_with_default(exc):
+                    label = current or "default"
+                    next_label = attempts[index + 1] or "default"
                     print(
-                        f"[ytdlp] player_client={client!r} failed; retrying with default: {exc}",
+                        f"[ytdlp] player_client={label!r} failed; trying {next_label!r}: {exc}",
                         flush=True,
                     )
                     continue
@@ -737,6 +831,18 @@ def fetch_preview_info(
         raise RuntimeError("動画情報を取得できませんでした。")
 
     duration = info.get("duration")
+    heights = []
+    for fmt in info.get("formats") or []:
+        try:
+            fmt_height = int(fmt.get("height") or 0)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if fmt_height > 0:
+            heights.append(fmt_height)
+
+    subtitle_langs = set((info.get("subtitles") or {}).keys()) | set(
+        (info.get("automatic_captions") or {}).keys()
+    )
     data = {
         "title": info.get("title") or "",
         "duration": duration,
@@ -747,12 +853,22 @@ def fetch_preview_info(
         "filesize_approx": info.get("filesize_approx"),
         "is_live": bool(info.get("is_live")),
         "client_used": client_used,
+        "video_id": info.get("id") or "",
+        "max_height": max(heights) if heights else None,
+        "subtitles_available": any(lang in subtitle_langs for lang in ("ja", "ja-orig", "en")),
     }
     store_preview_cache(url, info, client_used, data)
     return data
 
 
-def run_download(job_id: str, url: str, mode: str) -> None:
+def run_download(
+    job_id: str,
+    url: str,
+    mode: str,
+    height: str = DEFAULT_HEIGHT,
+    audio_bitrate: str = DEFAULT_AUDIO_BITRATE,
+    subtitles: bool = False,
+) -> None:
     job_dir = os.path.join(DOWNLOAD_ROOT, job_id)
     os.makedirs(job_dir, exist_ok=True)
 
@@ -798,9 +914,18 @@ def run_download(job_id: str, url: str, mode: str) -> None:
                 job["title"] = preview["title"]
             job["duration_text"] = preview.get("duration_text") or "-"
             job["thumbnail"] = preview.get("thumbnail") or ""
+            job["client_used"] = preview.get("client_used") or ""
             job["msg"] = "ダウンロードを開始しています..."
 
-        ydl_opts = build_ydl_opts(job_id, mode, job_dir, client=preview.get("client_used", ""))
+        ydl_opts = build_ydl_opts(
+            job_id,
+            mode,
+            job_dir,
+            client=preview.get("client_used", ""),
+            height=height,
+            audio_bitrate=audio_bitrate,
+            subtitles=subtitles,
+        )
         cached_info = (cached_entry or {}).get("info")
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             with jobs_lock:
@@ -832,6 +957,24 @@ def run_download(job_id: str, url: str, mode: str) -> None:
         if not final_path or not os.path.exists(final_path):
             raise RuntimeError("ダウンロード後のファイルが見つかりませんでした。")
 
+        # 字幕サイドカーが存在したか確認する。EmbedSubtitle は埋め込み後に
+        # サイドカーを削除するため、抽出結果の requested_subtitles も見る。
+        subtitle_exts = (".srt", ".vtt", ".ass", ".ttml", ".json3")
+        had_subtitle = bool(info.get("requested_subtitles")) or any(
+            path.lower().endswith(subtitle_exts)
+            for path in glob.glob(os.path.join(job_dir, "*"))
+            if os.path.isfile(path)
+        )
+        # 字幕・サムネイルなどの副産物は配信対象にしない（埋め込み後に削除）
+        for pattern in ("*.srt", "*.vtt", "*.ass", "*.ttml", "*.json3", "*.jpg", "*.jpeg", "*.png", "*.webp"):
+            for path in glob.glob(os.path.join(job_dir, pattern)):
+                if path == final_path:
+                    continue
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
         with jobs_lock:
             job = jobs.get(job_id)
             if not job:
@@ -848,7 +991,10 @@ def run_download(job_id: str, url: str, mode: str) -> None:
                 job["percent"] = 100.0
                 job["stage"] = "done"
                 job["title"] = title or os.path.splitext(os.path.basename(final_path))[0]
-                job["msg"] = "完了しました。"
+                if subtitles and not had_subtitle:
+                    job["msg"] = "完了しました（字幕は見つかりませんでした）。"
+                else:
+                    job["msg"] = "完了しました。"
                 job["filename"] = os.path.basename(final_path)
                 job["filepath"] = final_path
 
@@ -943,6 +1089,58 @@ def index():
     return render_template("index.html")
 
 
+@app.get("/health")
+def health():
+    return jsonify({"ok": True})
+
+
+def package_version(name: str) -> str | None:
+    try:
+        return importlib.metadata.version(name)
+    except Exception:
+        return None
+
+
+@app.get("/api/diagnostics")
+def api_diagnostics():
+    """Expose non-secret environment details for BOT / format troubleshooting."""
+    token = (os.environ.get("DIAGNOSTICS_TOKEN") or "").strip()
+    if token and request.args.get("token") != token:
+        return jsonify({"error": "token が違います。"}), 401
+
+    exists, logged_in = cookie_file_status()
+    proxy = (os.environ.get("YTDLP_PROXY") or "").strip()
+    deno_path = shutil.which("deno")
+    return jsonify(
+        {
+            "ok": True,
+            "ytdlp_version": getattr(yt_dlp.version, "__version__", None),
+            "ejs_version": package_version("yt-dlp-ejs"),
+            "pot_provider_version": package_version("bgutil-ytdlp-pot-provider"),
+            "deno": deno_path,
+            "js_runtimes": {"deno": bool(deno_path)},
+            "cookies": {
+                "configured_path": bool(os.environ.get("COOKIES_PATH")),
+                "present": exists,
+                "login_cookies": logged_in,
+            },
+            "player_client": get_configured_client(),
+            "client_attempts": [client or "default" for client in get_client_attempts()],
+            "proxy": {
+                "configured": bool(proxy),
+                "url": mask_proxy_url(proxy) if proxy else "",
+            },
+            "external_downloader": (os.environ.get("YTDLP_EXTERNAL_DOWNLOADER") or "off").strip().lower(),
+            "max_jobs": MAX_JOBS,
+            "preview_cache": {
+                "ttl_seconds": PREVIEW_CACHE_TTL_SECONDS,
+                "entries": len(_preview_cache),
+                "max_entries": PREVIEW_CACHE_MAX_ENTRIES,
+            },
+        }
+    )
+
+
 @app.post("/api/preview")
 def api_preview():
     ip = get_client_ip()
@@ -978,12 +1176,61 @@ def api_preview():
                 "thumbnail": info.get("thumbnail") or "",
                 "uploader": info.get("uploader") or "",
                 "filesize_approx": info.get("filesize_approx"),
+                "video_id": info.get("video_id") or "",
+                "max_height": info.get("max_height"),
+                "subtitles_available": bool(info.get("subtitles_available")),
+                "client_used": info.get("client_used") or "",
                 "warning": warning,
             }
         )
     except Exception as exc:
         traceback.print_exc()
         return jsonify({"error": friendly_error_message(exc)}), 400
+
+
+@app.get("/api/thumbnail")
+def api_thumbnail():
+    raw_url = (request.args.get("url") or "").strip()
+    parsed = urlparse(raw_url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not (
+        host == "ytimg.com"
+        or host.endswith(".ytimg.com")
+        or host.endswith(".ggpht.com")
+        or host.endswith(".googleusercontent.com")
+    ):
+        return jsonify({"error": "サムネイルURLが不正です。"}), 400
+
+    safe_v = ""
+    match = re.fullmatch(r"[A-Za-z0-9_-]{6,20}", (request.args.get("v") or "").strip())
+    if match:
+        safe_v = match.group(0)
+
+    max_bytes = 15 * 1024 * 1024
+    req = urllib.request.Request(raw_url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            content_type = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if not content_type.startswith("image/"):
+                return jsonify({"error": "サムネイル画像を取得できませんでした。"}), 502
+            payload = resp.read(max_bytes + 1)
+    except Exception as exc:
+        print(f"[thumbnail] fetch failed: {exc}", flush=True)
+        return jsonify({"error": "サムネイル画像を取得できませんでした。"}), 502
+
+    if not payload:
+        return jsonify({"error": "サムネイル画像を取得できませんでした。"}), 502
+    if len(payload) > max_bytes:
+        return jsonify({"error": "サムネイル画像が大きすぎます。"}), 502
+
+    response = send_file(
+        io.BytesIO(payload),
+        mimetype=content_type,
+        as_attachment=True,
+        download_name=f"{safe_v or 'thumbnail'}.jpg",
+    )
+    response.headers["Cache-Control"] = "public, max-age=86400"
+    return response
 
 
 @app.post("/api/download")
@@ -998,6 +1245,23 @@ def api_download():
     mode = (data.get("mode") or "mp4").strip().lower()
     if mode not in ("mp4", "mp3"):
         return jsonify({"error": "mode は mp4 または mp3 を指定してください。"}), 400
+
+    height = str(data.get("height") or "").strip()
+    audio_bitrate = str(data.get("audio_bitrate") or "").strip()
+    subtitles = bool(data.get("subtitles"))
+    if mode == "mp4":
+        if height and height not in QUALITY_HEIGHTS:
+            return jsonify({"error": "画質は 360 / 720 / 1080 のいずれかを指定してください。"}), 400
+        if not height:
+            height = DEFAULT_HEIGHT
+        audio_bitrate = DEFAULT_AUDIO_BITRATE
+    else:
+        if audio_bitrate and audio_bitrate not in AUDIO_BITRATES:
+            return jsonify({"error": "音質は 128 / 192 / 320 のいずれかを指定してください。"}), 400
+        if not audio_bitrate:
+            audio_bitrate = DEFAULT_AUDIO_BITRATE
+        height = DEFAULT_HEIGHT
+        subtitles = False
 
     try:
         url = normalize_youtube_url(raw_url)
@@ -1014,6 +1278,9 @@ def api_download():
             "id": job_id,
             "url": url,
             "mode": mode,
+            "height": height,
+            "audio_bitrate": audio_bitrate,
+            "subtitles": subtitles,
             "status": "queued",
             "percent": 0,
             "stage": "queued",
@@ -1025,9 +1292,14 @@ def api_download():
             "cancel_requested": False,
             "duration_text": "-",
             "thumbnail": "",
+            "client_used": "",
         }
 
-    thread = threading.Thread(target=run_download, args=(job_id, url, mode), daemon=True)
+    thread = threading.Thread(
+        target=run_download,
+        args=(job_id, url, mode, height, audio_bitrate, subtitles),
+        daemon=True,
+    )
     thread.start()
     return jsonify({"job_id": job_id})
 
@@ -1072,6 +1344,10 @@ def api_status(job_id: str):
                 "title": job["title"],
                 "msg": job["msg"],
                 "mode": job.get("mode", "mp4"),
+                "height": job.get("height", DEFAULT_HEIGHT),
+                "audio_bitrate": job.get("audio_bitrate", DEFAULT_AUDIO_BITRATE),
+                "subtitles": bool(job.get("subtitles")),
+                "client_used": job.get("client_used", ""),
                 "duration_text": job.get("duration_text", "-"),
                 "thumbnail": job.get("thumbnail", ""),
             }

@@ -4,7 +4,7 @@ services:
     runtime: docker
     plan: free
     autoDeploy: true
-    healthCheckPath: /
+    healthCheckPath: /health
     dockerfilePath: ./Dockerfile
     envVars:
       - key: COOKIES_PATH
@@ -15,3 +15,7 @@ services:
         value: "7200"
       - key: RATE_LIMIT_MAX_REQUESTS
         value: "10"
+      - key: YTDLP_CONCURRENT_FRAGMENTS
+        value: "4"
+      - key: PREVIEW_CACHE_TTL_SECONDS
+        value: "600"

@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#06080f">
   <title>YTD Studio | YouTube Downloader</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230d1220'/%3E%3Cpath d='M25 18l22 14-22 14z' fill='%2322d3ee'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
@@ -30,6 +31,8 @@
     }
 
     * { box-sizing: border-box; }
+
+    [hidden] { display: none !important; }
 
     html { color-scheme: dark; }
 
@@ -310,6 +313,138 @@
 
     .action-buttons { display: flex; gap: 10px; margin-left: auto; }
 
+    .options-row {
+      display: flex;
+      align-items: center;
+      gap: 10px 18px;
+      flex-wrap: wrap;
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px dashed rgba(148, 163, 184, 0.14);
+    }
+
+    .chip-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+
+    .chip-caption {
+      margin-right: 2px;
+      color: var(--muted);
+      font-size: 0.72rem;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    .chip { position: relative; display: inline-flex; }
+
+    .chip input {
+      position: absolute;
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .chip-face {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 6px 11px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: rgba(4, 7, 14, 0.6);
+      color: var(--muted);
+      font-size: 0.74rem;
+      font-weight: 800;
+      line-height: 1.2;
+      white-space: nowrap;
+      cursor: pointer;
+      user-select: none;
+      transition: color 0.2s, border-color 0.2s, background 0.2s, box-shadow 0.2s, opacity 0.2s;
+    }
+
+    .chip:not(.is-disabled):hover .chip-face {
+      color: #dbe4f5;
+      border-color: var(--line-strong);
+      background: rgba(148, 163, 184, 0.1);
+    }
+
+    .chip input:checked + .chip-face {
+      color: #031014;
+      border-color: transparent;
+      background: var(--grad-green);
+      box-shadow: 0 4px 16px rgba(34, 211, 238, 0.22);
+    }
+
+    .chip input:focus-visible + .chip-face {
+      outline: 2px solid var(--cyan);
+      outline-offset: 2px;
+    }
+
+    .chip input:disabled + .chip-face,
+    .chip.is-disabled .chip-face {
+      opacity: 0.35;
+      cursor: not-allowed;
+      background: rgba(4, 7, 14, 0.6);
+      color: var(--muted);
+      box-shadow: none;
+    }
+
+    .subtitle-group {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      flex-wrap: wrap;
+      margin-left: auto;
+      min-width: 0;
+    }
+
+    .subtitle-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 11px;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: rgba(4, 7, 14, 0.6);
+      color: #c7d2e5;
+      font-size: 0.73rem;
+      font-weight: 700;
+      line-height: 1.3;
+      cursor: pointer;
+      user-select: none;
+      transition: border-color 0.2s, background 0.2s, opacity 0.2s;
+    }
+
+    .subtitle-label:hover { border-color: var(--line-strong); background: rgba(148, 163, 184, 0.08); }
+
+    .subtitle-label:focus-within {
+      border-color: rgba(34, 211, 238, 0.6);
+      box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.1);
+    }
+
+    .subtitle-label input[type="checkbox"] {
+      width: 14px;
+      height: 14px;
+      margin: 0;
+      flex: none;
+      accent-color: var(--cyan);
+      cursor: pointer;
+    }
+
+    .subtitle-label input[type="checkbox"]:disabled { cursor: not-allowed; accent-color: #566078; }
+
+    .subtitle-tag {
+      padding: 1px 6px;
+      border: 1px solid rgba(34, 211, 238, 0.3);
+      border-radius: 999px;
+      background: rgba(34, 211, 238, 0.08);
+      color: var(--cyan);
+      font-size: 0.58rem;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+    }
+
+    .subtitle-note { color: #6b7490; font-size: 0.68rem; line-height: 1.45; }
+
+    .subtitle-group.is-unavailable .subtitle-label { opacity: 0.55; cursor: not-allowed; }
+
     .btn {
       display: inline-flex;
       align-items: center;
@@ -365,17 +500,91 @@
 
     .preview-inner { display: flex; gap: 14px; align-items: center; }
 
-    .preview-thumb {
+    .preview-media {
+      position: relative;
       width: 176px;
       aspect-ratio: 16 / 9;
-      object-fit: cover;
-      border-radius: 12px;
-      border: 1px solid var(--line);
-      background: #0a0f1c;
       flex: none;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: #0a0f1c;
+      overflow: hidden;
     }
 
-    .preview-meta { min-width: 0; }
+    .preview-thumb {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      border: 0;
+      border-radius: 0;
+      background: #0a0f1c;
+    }
+
+    .preview-media iframe {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border: 0;
+    }
+
+    .preview-play {
+      position: absolute;
+      inset: 0;
+      z-index: 1;
+      display: grid;
+      place-items: center;
+      width: 100%;
+      height: 100%;
+      padding: 0;
+      border: 0;
+      background: linear-gradient(180deg, rgba(3, 6, 12, 0.04), rgba(3, 6, 12, 0.36));
+      cursor: pointer;
+      transition: background 0.2s;
+    }
+
+    .preview-play:hover { background: linear-gradient(180deg, rgba(3, 6, 12, 0.1), rgba(3, 6, 12, 0.46)); }
+    .preview-play:focus-visible { outline: 2px solid var(--cyan); outline-offset: -4px; }
+    .preview-play svg { width: 52px; height: 52px; transition: transform 0.2s; filter: drop-shadow(0 6px 18px rgba(0, 0, 0, 0.5)); }
+    .preview-play:hover svg { transform: scale(1.08); }
+    .preview-play:disabled { cursor: not-allowed; opacity: 0.55; }
+
+    .preview-meta { min-width: 0; flex: 1; }
+
+    .preview-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+
+    .preview-link,
+    .thumb-save {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      background: rgba(148, 163, 184, 0.07);
+      color: #c7d2e5;
+      font-family: inherit;
+      font-size: 0.7rem;
+      font-weight: 700;
+      line-height: 1.3;
+      text-decoration: none;
+      cursor: pointer;
+      transition: background 0.2s, border-color 0.2s, color 0.2s, opacity 0.2s;
+    }
+
+    .preview-link:hover,
+    .thumb-save:hover:not(:disabled) {
+      background: rgba(34, 211, 238, 0.1);
+      border-color: rgba(34, 211, 238, 0.35);
+      color: var(--cyan);
+    }
+
+    .preview-link:focus-visible,
+    .thumb-save:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+
+    .thumb-save:disabled { opacity: 0.45; cursor: not-allowed; }
+    .preview-link svg, .thumb-save svg { width: 13px; height: 13px; flex: none; }
 
     .preview-title {
       font-size: 0.98rem;
@@ -619,8 +828,10 @@
       .mode-group { justify-content: space-between; width: 100%; }
       .action-buttons { width: 100%; margin-left: 0; }
       .action-buttons .btn { flex: 1; padding: 13px 12px; }
+      .options-row { align-items: flex-start; gap: 10px; }
+      .subtitle-group { margin-left: 0; }
       .preview-inner { flex-direction: column; align-items: stretch; }
-      .preview-thumb { width: 100%; }
+      .preview-media { width: 100%; }
       .stats { grid-template-columns: 1fr; }
       .stat-wide { grid-column: span 1; }
       .actions .download-link, .actions .btn { width: 100%; justify-content: center; }
@@ -648,13 +859,13 @@
         <div>
           <div class="eyebrow">YouTube Downloader</div>
           <h1>YTD <span>Studio</span></h1>
-          <p class="tagline">URL を貼るだけ。MP4 1080p / MP3 192kbps をすばやく保存。</p>
+          <p class="tagline">URL を貼るだけ。MP4 360p〜1080p / MP3 128〜320kbps をすばやく保存。</p>
         </div>
       </div>
       <div class="badges" aria-hidden="true">
         <span class="badge"><i></i>HIGH SPEED</span>
         <span class="badge">MAX 1080p</span>
-        <span class="badge">MP3 192k</span>
+        <span class="badge">MP3 320k</span>
       </div>
     </header>
 
@@ -676,8 +887,8 @@
               <span class="mode-caption">保存形式</span>
               <label class="mode-toggle" for="mp3-toggle">
                 <input id="mp3-toggle" type="checkbox">
-                <span class="mode-opt mode-mp4">MP4 1080p</span>
-                <span class="mode-opt mode-mp3">MP3 192k</span>
+                <span class="mode-opt mode-mp4">MP4</span>
+                <span class="mode-opt mode-mp3">MP3</span>
               </label>
             </div>
             <div class="action-buttons">
@@ -698,15 +909,84 @@
               </button>
             </div>
           </div>
+
+          <div class="options-row">
+            <div id="quality-group" class="chip-group" role="group" aria-label="画質">
+              <span class="chip-caption">画質</span>
+              <label class="chip">
+                <input type="radio" name="height" value="360">
+                <span class="chip-face">360p</span>
+              </label>
+              <label class="chip">
+                <input type="radio" name="height" value="720">
+                <span class="chip-face">720p</span>
+              </label>
+              <label class="chip">
+                <input type="radio" name="height" value="1080" checked>
+                <span class="chip-face">1080p</span>
+              </label>
+            </div>
+
+            <div id="bitrate-group" class="chip-group" role="group" aria-label="音声ビットレート" hidden>
+              <span class="chip-caption">音声</span>
+              <label class="chip">
+                <input type="radio" name="audio_bitrate" value="128">
+                <span class="chip-face">128k</span>
+              </label>
+              <label class="chip">
+                <input type="radio" name="audio_bitrate" value="192" checked>
+                <span class="chip-face">192k</span>
+              </label>
+              <label class="chip">
+                <input type="radio" name="audio_bitrate" value="320">
+                <span class="chip-face">320k</span>
+              </label>
+            </div>
+
+            <div id="subtitle-group" class="subtitle-group">
+              <label class="subtitle-label" for="subtitle-toggle">
+                <input id="subtitle-toggle" type="checkbox">
+                <span>日本語字幕を埋め込む</span>
+                <span class="subtitle-tag">MP4</span>
+              </label>
+              <span id="subtitle-note" class="subtitle-note" hidden>この動画には日本語/英語字幕がありません。</span>
+            </div>
+          </div>
         </form>
 
         <div id="preview-panel" class="preview-panel">
           <div class="preview-inner">
-            <img id="preview-thumb" class="preview-thumb" alt="動画サムネイル">
+            <div id="preview-media" class="preview-media">
+              <img id="preview-thumb" class="preview-thumb" alt="動画サムネイル">
+              <button id="preview-play" class="preview-play" type="button" aria-label="プレビュー再生" hidden>
+                <svg viewBox="0 0 64 64" aria-hidden="true">
+                  <circle cx="32" cy="32" r="30" fill="rgba(6, 8, 15, 0.55)" stroke="rgba(255, 255, 255, 0.75)" stroke-width="2"></circle>
+                  <path d="M26 20.5v23L45 32z" fill="#fff"></path>
+                </svg>
+              </button>
+            </div>
             <div class="preview-meta">
               <div id="preview-title" class="preview-title"></div>
               <div id="preview-sub" class="preview-sub"></div>
               <div id="preview-warning" class="preview-warning"></div>
+              <div class="preview-actions">
+                <a id="preview-open" class="preview-link" href="#" target="_blank" rel="noopener" hidden>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path d="M14 4h6v6"></path>
+                    <path d="M20 4l-8 8"></path>
+                    <path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"></path>
+                  </svg>
+                  YouTube で開く
+                </a>
+                <button id="thumb-save" class="thumb-save" type="button" hidden>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                    <path d="M12 3v11"></path>
+                    <path d="M7.5 9.5L12 14l4.5-4.5"></path>
+                    <path d="M5 20h14"></path>
+                  </svg>
+                  サムネ保存
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -761,8 +1041,8 @@
       <aside class="card side-card">
         <div class="side-title">Session</div>
         <h2 class="side-heading">出力スペック</h2>
-        <div class="spec-row"><span class="spec-label">動画</span><span class="spec-value">MP4 / 1080p</span></div>
-        <div class="spec-row"><span class="spec-label">音声</span><span class="spec-value">MP3 / 192kbps</span></div>
+        <div class="spec-row"><span class="spec-label">動画</span><span class="spec-value">MP4 / 360p〜1080p</span></div>
+        <div class="spec-row"><span class="spec-label">音声</span><span class="spec-value">MP3 / 128〜320kbps</span></div>
         <div class="spec-row"><span class="spec-label">最大の長さ</span><span class="spec-value">2 時間</span></div>
         <div class="spec-row"><span class="spec-label">ファイル保持</span><span class="spec-value">1 時間</span></div>
         <div class="tip-box">
@@ -774,7 +1054,7 @@
 
     <div class="footer">
       完了するとダウンロードリンクが表示されます。処理中はキャンセルできます。<br>
-      <kbd>MP4</kbd> は 1080p 以下・<kbd>MP3</kbd> は 192kbps で保存されます。
+      <kbd>MP4</kbd> は 360p〜1080p・<kbd>MP3</kbd> は 128〜320kbps で保存されます。MP4 では日本語字幕を埋め込めます。
     </div>
   </main>
 
@@ -800,10 +1080,22 @@
       const downloadLinkLabel = document.getElementById('download-link-label');
 
       const previewPanel = document.getElementById('preview-panel');
+      const previewMedia = document.getElementById('preview-media');
       const previewThumb = document.getElementById('preview-thumb');
+      const previewPlay = document.getElementById('preview-play');
+      const previewOpen = document.getElementById('preview-open');
       const previewTitle = document.getElementById('preview-title');
       const previewSub = document.getElementById('preview-sub');
       const previewWarning = document.getElementById('preview-warning');
+      const thumbSave = document.getElementById('thumb-save');
+
+      const qualityGroup = document.getElementById('quality-group');
+      const bitrateGroup = document.getElementById('bitrate-group');
+      const subtitleGroup = document.getElementById('subtitle-group');
+      const subtitleToggle = document.getElementById('subtitle-toggle');
+      const subtitleNote = document.getElementById('subtitle-note');
+      const qualityInputs = Array.prototype.slice.call(document.querySelectorAll('input[name="height"]'));
+      const bitrateInputs = Array.prototype.slice.call(document.querySelectorAll('input[name="audio_bitrate"]'));
 
       const STAGE_LABELS = {
         queued: '待機',
@@ -820,6 +1112,10 @@
       let pollTimer = null;
       let polling = false;
       let isBusy = false;
+      let currentVideoId = '';
+      let currentMaxHeight = null;
+      let currentSubtitlesAvailable = null;
+      let currentDurationText = '-';
 
       function setBusy(busy) {
         isBusy = busy;
@@ -830,6 +1126,7 @@
         pasteBtn.disabled = busy;
         submitBtn.textContent = busy ? '処理中...' : 'ダウンロード開始';
         cancelBtn.style.display = busy ? 'inline-flex' : 'none';
+        syncAvailability();
       }
 
       function setMessage(text, type) {
@@ -886,13 +1183,115 @@
         return mp3Toggle.checked ? 'mp3' : 'mp4';
       }
 
+      function checkedValue(name, fallback) {
+        const input = document.querySelector('input[name="' + name + '"]:checked');
+        return input ? String(input.value) : fallback;
+      }
+
+      function currentHeight() {
+        return checkedValue('height', '1080');
+      }
+
+      function currentBitrate() {
+        return checkedValue('audio_bitrate', '192');
+      }
+
+      function currentSubtitles() {
+        return currentMode() === 'mp4' && subtitleToggle.checked;
+      }
+
+      function modeLabel(mode, height, bitrate) {
+        return mode === 'mp3' ? 'MP3・' + bitrate + 'kbps' : 'MP4・' + height + 'p';
+      }
+
       function updateModeLabel(durationText) {
-        const modeLabel = currentMode() === 'mp3' ? 'MP3・192kbps' : 'MP4・1080p';
-        modeText.textContent = modeLabel + ' / ' + (durationText || '-');
+        currentDurationText = durationText || '-';
+        modeText.textContent = modeLabel(currentMode(), currentHeight(), currentBitrate()) + ' / ' + currentDurationText;
+      }
+
+      function allowedHeights() {
+        if (typeof currentMaxHeight !== 'number') {
+          return [360, 720, 1080];
+        }
+        const allowed = [360, 720, 1080].filter(function (value) {
+          return value <= currentMaxHeight;
+        });
+        return allowed.length ? allowed : [360];
+      }
+
+      function applyMaxHeightSelection() {
+        if (typeof currentMaxHeight !== 'number') return;
+        if (Number(currentHeight()) <= currentMaxHeight) return;
+        const allowed = allowedHeights();
+        const pick = allowed[allowed.length - 1];
+        const target = document.querySelector('input[name="height"][value="' + pick + '"]');
+        if (target) target.checked = true;
+      }
+
+      function syncAvailability() {
+        const allowed = allowedHeights();
+        qualityInputs.forEach(function (input) {
+          const value = Number(input.value);
+          const overLimit = typeof currentMaxHeight === 'number' && allowed.indexOf(value) === -1;
+          input.disabled = isBusy || overLimit;
+          if (input.parentElement) {
+            input.parentElement.classList.toggle('is-disabled', overLimit && !isBusy);
+          }
+        });
+        bitrateInputs.forEach(function (input) {
+          input.disabled = isBusy;
+        });
+        const noSubtitles = currentSubtitlesAvailable === false;
+        subtitleToggle.disabled = isBusy || noSubtitles;
+        if (noSubtitles) subtitleToggle.checked = false;
+        subtitleGroup.classList.toggle('is-unavailable', noSubtitles);
+        subtitleNote.hidden = !noSubtitles;
+        previewPlay.disabled = isBusy;
+        thumbSave.disabled = isBusy;
+      }
+
+      function applyModeUI() {
+        const isMp3 = currentMode() === 'mp3';
+        qualityGroup.hidden = isMp3;
+        subtitleGroup.hidden = isMp3;
+        bitrateGroup.hidden = !isMp3;
+        if (isMp3) subtitleToggle.checked = false;
+        syncAvailability();
+      }
+
+      function resetPreviewMedia() {
+        const frames = previewMedia.querySelectorAll('iframe');
+        Array.prototype.forEach.call(frames, function (frame) {
+          frame.remove();
+        });
+        const hasThumb = !!previewThumb.getAttribute('src');
+        previewThumb.style.display = hasThumb ? 'block' : 'none';
+        previewMedia.hidden = !hasThumb;
+        previewPlay.hidden = !(hasThumb && currentVideoId);
+      }
+
+      function playPreview() {
+        if (!currentVideoId) return;
+        resetPreviewMedia();
+        if (previewMedia.hidden) return;
+
+        const frame = document.createElement('iframe');
+        frame.src = 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(currentVideoId) + '?autoplay=1&rel=0';
+        frame.title = (previewTitle.textContent || '動画') + ' のプレビュー';
+        frame.allow = 'autoplay; encrypted-media; picture-in-picture';
+        frame.allowFullscreen = true;
+        frame.referrerPolicy = 'strict-origin-when-cross-origin';
+        previewThumb.style.display = 'none';
+        previewPlay.hidden = true;
+        previewMedia.appendChild(frame);
       }
 
       function showPreview(data) {
         previewPanel.style.display = 'block';
+        currentVideoId = typeof data.video_id === 'string' ? data.video_id.trim() : '';
+        currentMaxHeight = typeof data.max_height === 'number' ? data.max_height : null;
+        currentSubtitlesAvailable = typeof data.subtitles_available === 'boolean' ? data.subtitles_available : null;
+
         previewTitle.textContent = data.title || 'タイトル不明';
         const parts = [];
         if (data.uploader) parts.push('投稿者: ' + data.uploader);
@@ -905,25 +1304,51 @@
             parts.push('推定サイズ: ' + mb.toFixed(1) + ' MB');
           }
         }
+        if (typeof data.max_height === 'number') {
+          parts.push('この動画の最大: ' + data.max_height + 'p');
+        }
         previewSub.textContent = parts.join(' / ') || '情報を取得しました。';
         previewWarning.textContent = data.warning || '';
 
         if (data.thumbnail) {
           previewThumb.src = data.thumbnail;
-          previewThumb.style.display = 'block';
         } else {
           previewThumb.removeAttribute('src');
-          previewThumb.style.display = 'none';
         }
+
+        applyMaxHeightSelection();
+        resetPreviewMedia();
+        syncAvailability();
+
+        previewOpen.hidden = !currentVideoId;
+        previewOpen.href = currentVideoId
+          ? 'https://www.youtube.com/watch?v=' + encodeURIComponent(currentVideoId)
+          : '#';
+        thumbSave.hidden = !data.thumbnail;
+
+        currentDurationText = data.duration_text || '-';
+        updateModeLabel(currentDurationText);
       }
 
       function clearPreview() {
         previewPanel.style.display = 'none';
+        currentVideoId = '';
+        currentMaxHeight = null;
+        currentSubtitlesAvailable = null;
+        currentDurationText = '-';
         previewTitle.textContent = '';
         previewSub.textContent = '';
         previewWarning.textContent = '';
         previewThumb.removeAttribute('src');
         previewThumb.style.display = 'none';
+        previewOpen.hidden = true;
+        previewOpen.href = '#';
+        thumbSave.hidden = true;
+        subtitleNote.hidden = true;
+        subtitleGroup.classList.remove('is-unavailable');
+        resetPreviewMedia();
+        syncAvailability();
+        updateModeLabel('-');
       }
 
       async function fetchPreview() {
@@ -984,14 +1409,16 @@
           const msg = data.msg || '';
           const mode = data.mode || currentMode();
           const durationText = data.duration_text || '-';
+          const height = data.height || currentHeight();
+          const bitrate = data.audio_bitrate || currentBitrate();
 
           setProgress(percent);
           statusText.textContent = combinedStatus(status, stage);
           titleText.textContent = title || '-';
           titleText.title = title || '';
           jobIdText.textContent = currentJobId || '-';
-          const modeLabel = mode === 'mp3' ? 'MP3・192kbps' : 'MP4・1080p';
-          modeText.textContent = modeLabel + ' / ' + durationText;
+          currentDurationText = durationText;
+          modeText.textContent = modeLabel(mode, height, bitrate) + ' / ' + durationText;
 
           if (status === 'done') {
             setMessage(msg || '完了しました。', 'success');
@@ -1096,7 +1523,13 @@
           const response = await fetch('/api/download', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-            body: JSON.stringify({ url: url, mode: currentMode() })
+            body: JSON.stringify({
+              url: url,
+              mode: currentMode(),
+              height: currentHeight(),
+              audio_bitrate: currentBitrate(),
+              subtitles: currentSubtitles()
+            })
           });
           const data = await response.json().catch(function () { return {}; });
           if (!response.ok) {
@@ -1123,16 +1556,37 @@
       previewBtn.addEventListener('click', fetchPreview);
       cancelBtn.addEventListener('click', cancelJob);
       pasteBtn.addEventListener('click', pasteUrl);
+      previewPlay.addEventListener('click', playPreview);
+
+      thumbSave.addEventListener('click', function () {
+        if (isBusy || !previewThumb.getAttribute('src')) return;
+        window.location.href = '/api/thumbnail?url=' + encodeURIComponent(previewThumb.src) + '&v=' + encodeURIComponent(currentVideoId || '');
+      });
+
       mp3Toggle.addEventListener('change', function () {
         if (!isBusy) {
-          const current = modeText.textContent.split(' / ').slice(1).join(' / ') || '-';
-          updateModeLabel(current);
+          applyModeUI();
+          updateModeLabel(currentDurationText);
         }
+      });
+
+      qualityInputs.forEach(function (input) {
+        input.addEventListener('change', function () {
+          if (!isBusy) updateModeLabel(currentDurationText);
+        });
+      });
+
+      bitrateInputs.forEach(function (input) {
+        input.addEventListener('change', function () {
+          if (!isBusy) updateModeLabel(currentDurationText);
+        });
       });
 
       urlInput.addEventListener('change', function () {
         clearPreview();
       });
+
+      applyModeUI();
     })();
   </script>
 </body>

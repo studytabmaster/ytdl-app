@@ -3,6 +3,7 @@ import ipaddress
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 import traceback
@@ -141,7 +142,7 @@ def friendly_error_message(exc: Exception) -> str:
         return "キャンセルされました。"
 
     if "sign in to confirm" in low or ("confirm you" in low and "not a bot" in low):
-        if get_cookies_opts():
+        if cookies_configured():
             return (
                 "YouTube側のBOT確認でブロックされました。Cookieは読み込まれていますが、"
                 "RenderのIPアドレスが原因の可能性があります。"
@@ -199,7 +200,18 @@ def format_duration(seconds: int | float | None) -> str:
     return f"{m}:{s:02d}"
 
 
-def get_cookies_opts() -> dict:
+def cookies_configured() -> bool:
+    cookies_path = os.environ.get("COOKIES_PATH")
+    return bool(cookies_path and os.path.isfile(cookies_path))
+
+
+def get_cookies_opts(dest_dir: str | None = None) -> dict:
+    """Return yt-dlp cookie options using a writable copy of COOKIES_PATH.
+
+    Render mounts secret files read-only, but yt-dlp writes the cookie jar back
+    to the file after a download. Copying to a writable location avoids
+    "Read-only file system" errors.
+    """
     global _cookie_logged
     cookies_path = os.environ.get("COOKIES_PATH")
     exists = bool(cookies_path and os.path.isfile(cookies_path))
@@ -213,7 +225,29 @@ def get_cookies_opts() -> dict:
                     print(f"[cookies] cookie file not found (COOKIES_PATH={cookies_path!r})", flush=True)
                 _cookie_logged = True
 
-    return {"cookiefile": cookies_path} if exists else {}
+    if not exists:
+        return {}
+
+    if dest_dir:
+        cookie_dir = os.path.join(dest_dir, ".cookies")
+        try:
+            os.makedirs(cookie_dir, exist_ok=True)
+        except OSError as exc:
+            print(f"[cookies] could not create cookie directory: {exc}", flush=True)
+            return {}
+        writable_path = os.path.join(cookie_dir, "cookies.txt")
+    else:
+        fd, writable_path = tempfile.mkstemp(prefix="ytdl_cookies_", suffix=".txt")
+        os.close(fd)
+
+    try:
+        shutil.copyfile(cookies_path, writable_path)
+        os.chmod(writable_path, 0o600)
+    except OSError as exc:
+        print(f"[cookies] could not copy cookie file: {exc}", flush=True)
+        return {}
+
+    return {"cookiefile": writable_path}
 
 
 def get_youtube_opts() -> dict:
@@ -356,22 +390,32 @@ def build_ydl_opts(job_id: str, mode: str, job_dir: str) -> dict:
             }
         )
 
-    opts.update(get_cookies_opts())
+    opts.update(get_cookies_opts(job_dir))
     opts.update(get_youtube_opts())
     return opts
 
 
-def fetch_preview_info(url: str) -> dict:
+def fetch_preview_info(url: str, cookie_dir: str | None = None) -> dict:
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
     }
-    ydl_opts.update(get_cookies_opts())
+    cookie_opts = get_cookies_opts(cookie_dir)
+    ydl_opts.update(cookie_opts)
     ydl_opts.update(get_youtube_opts())
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    finally:
+        if not cookie_dir:
+            cookie_path = cookie_opts.get("cookiefile")
+            if cookie_path:
+                try:
+                    os.remove(cookie_path)
+                except OSError:
+                    pass
     if not info:
         raise RuntimeError("動画情報を取得できませんでした。")
 
@@ -407,7 +451,7 @@ def run_download(job_id: str, url: str, mode: str) -> None:
                 raise DownloadCancelled("ユーザーによりキャンセルされました。")
 
         # 事前に情報取得して、尺制限や基本情報を確認する
-        preview = fetch_preview_info(url)
+        preview = fetch_preview_info(url, job_dir)
         duration = preview.get("duration")
         if duration and duration > MAX_DURATION_SECONDS:
             limit_min = MAX_DURATION_SECONDS // 60

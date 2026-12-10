@@ -42,6 +42,8 @@ _cleanup_started = False
 _cleanup_lock = threading.Lock()
 _cookie_logged = False
 _cookie_log_lock = threading.Lock()
+_proxy_logged = False
+_proxy_log_lock = threading.Lock()
 
 
 def now_ts() -> float:
@@ -173,6 +175,16 @@ def friendly_error_message(exc: Exception) -> str:
         ("removed by the uploader", "投稿者により削除された動画です。"),
         ("account associated with this video has been terminated", "この動画のアカウントは停止されています。"),
         (
+            "failed to extract any player response",
+            "YouTubeがすべてのプレイヤー応答を拒否しました。RenderのIPアドレスがブロックされている可能性が高いです。"
+            "環境変数 YTDLP_PROXY に住宅用プロキシを設定するか、ローカル実行に切り替えてください。",
+        ),
+        (
+            "http error 403",
+            "YouTubeがアクセスを拒否しました（403）。RenderのIPアドレスがブロックされている可能性があります。"
+            "環境変数 YTDLP_PROXY に住宅用プロキシを設定してください。",
+        ),
+        (
             "requested format is not available",
             "指定された形式が利用できませんでした。しばらくしてから再試行するか、別の動画でお試しください。"
             "YTDLP_PLAYER_CLIENT を設定している場合は削除すると改善する場合があります。",
@@ -303,12 +315,32 @@ def get_cookies_opts(dest_dir: str | None = None) -> dict:
 
 
 DEFAULT_CLIENT_VALUES = {"", "default", "auto", "none", "-"}
+# yt-dlp removes these clients when login cookies are present because they do
+# not support cookies. If one of them is the only requested client, extraction
+# fails with "Failed to extract any player response".
+COOKIE_UNSUPPORTED_CLIENTS = {
+    "android",
+    "android_vr",
+    "ios",
+    "ios_producer",
+    "tv_simply",
+    "visionos",
+}
 
 
 def get_configured_client() -> str:
     client = (os.environ.get("YTDLP_PLAYER_CLIENT") or "").strip()
     if client.lower() in DEFAULT_CLIENT_VALUES:
         return ""
+    if client.lower() in COOKIE_UNSUPPORTED_CLIENTS:
+        exists, logged_in = cookie_file_status()
+        if logged_in:
+            print(
+                f"[ytdlp] ignoring YTDLP_PLAYER_CLIENT={client!r} "
+                "because login cookies are configured and this client does not support cookies",
+                flush=True,
+            )
+            return ""
     return client
 
 
@@ -324,6 +356,16 @@ def get_youtube_opts(client: str | None = None) -> dict:
 def is_format_unavailable(exc: Exception) -> bool:
     low = str(exc).lower()
     return "requested format is not available" in low or "no video formats found" in low
+
+
+def should_retry_with_default(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return (
+        is_format_unavailable(exc)
+        or "failed to extract any player response" in low
+        or "sign in to confirm" in low
+        or "http error 403" in low
+    )
 
 
 class _QuietLogger:
@@ -356,6 +398,23 @@ def get_ffmpeg_opts() -> dict:
     if exe and os.path.isfile(exe):
         return {"ffmpeg_location": exe}
     return {}
+
+
+def mask_proxy_url(url: str) -> str:
+    return re.sub(r"(://[^:/@]+:)[^@]*@", r"\1***@", url)
+
+
+def get_proxy_opts() -> dict:
+    global _proxy_logged
+    proxy = (os.environ.get("YTDLP_PROXY") or "").strip()
+    if not proxy:
+        return {}
+    if not _proxy_logged:
+        with _proxy_log_lock:
+            if not _proxy_logged:
+                print(f"[proxy] using proxy: {mask_proxy_url(proxy)}", flush=True)
+                _proxy_logged = True
+    return {"proxy": proxy}
 
 
 def get_active_job_count() -> int:
@@ -494,6 +553,7 @@ def build_ydl_opts(job_id: str, mode: str, job_dir: str, client: str | None = No
     opts.update(get_cookies_opts(job_dir))
     opts.update(get_youtube_opts(client))
     opts.update(get_ffmpeg_opts())
+    opts.update(get_proxy_opts())
     return opts
 
 
@@ -502,6 +562,7 @@ def fetch_preview_info(url: str, cookie_dir: str | None = None, client: str | No
         client = get_configured_client()
 
     cookie_opts = get_cookies_opts(cookie_dir)
+    proxy_opts = get_proxy_opts()
     attempts = [client]
     if client:
         # Some player clients (e.g. web_safari) can return storyboards only.
@@ -520,6 +581,7 @@ def fetch_preview_info(url: str, cookie_dir: str | None = None, client: str | No
                 "logger": _QuietLogger(),
             }
             ydl_opts.update(cookie_opts)
+            ydl_opts.update(proxy_opts)
             ydl_opts.update(get_youtube_opts(current))
             try:
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -527,9 +589,9 @@ def fetch_preview_info(url: str, cookie_dir: str | None = None, client: str | No
                 client_used = current
                 break
             except Exception as exc:
-                if index == 0 and client and is_format_unavailable(exc):
+                if index == 0 and client and should_retry_with_default(exc):
                     print(
-                        f"[ytdlp] player_client={client!r} returned no usable formats; retrying with default",
+                        f"[ytdlp] player_client={client!r} failed; retrying with default: {exc}",
                         flush=True,
                     )
                     continue

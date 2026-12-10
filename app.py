@@ -142,16 +142,23 @@ def friendly_error_message(exc: Exception) -> str:
         return "キャンセルされました。"
 
     if "sign in to confirm" in low or ("confirm you" in low and "not a bot" in low):
-        if cookies_configured():
+        exists, logged_in = cookie_file_status()
+        if not exists:
             return (
-                "YouTube側のBOT確認でブロックされました。Cookieは読み込まれていますが、"
-                "RenderのIPアドレスが原因の可能性があります。"
-                "環境変数 YTDLP_PLAYER_CLIENT を削除（未設定）にして再デプロイし、"
-                "それでも改善しない場合は android_vr などを試してください。"
+                "Cookieが読み込まれていません。Renderの Secret Files に cookies.txt を追加し、"
+                "環境変数 COOKIES_PATH=/etc/secrets/cookies.txt を設定してください。"
+            )
+        if not logged_in:
+            return (
+                "Cookieファイルは読み込まれていますが、YouTubeのログインCookie（LOGIN_INFO / SAPISID）が"
+                "含まれていません。YouTubeにログインした状態で cookies.txt を再エクスポートし、"
+                "Renderの Secret File を更新してください。"
             )
         return (
-            "Cookieが読み込まれていません。Renderの Secret Files に cookies.txt を追加し、"
-            "環境変数 COOKIES_PATH=/etc/secrets/cookies.txt を設定してください。"
+            "YouTube側のBOT確認でブロックされました。Cookieはログイン済みですが、"
+            "RenderのIPアドレスが原因の可能性があります。"
+            "環境変数 YTDLP_PLAYER_CLIENT を削除（未設定）にして再デプロイしても改善しない場合は、"
+            "住宅用プロキシまたはローカル実行が必要です。"
         )
 
     patterns = [
@@ -205,9 +212,42 @@ def format_duration(seconds: int | float | None) -> str:
     return f"{m}:{s:02d}"
 
 
-def cookies_configured() -> bool:
+def cookie_file_status() -> tuple[bool, bool]:
+    """Return (file_exists, has_login_cookies).
+
+    Login cookies are required for YouTube to treat the request as a signed-in
+    session. A cookies.txt exported while signed out only contains guest cookies
+    (VISITOR_INFO1_LIVE, YSC, PREF, ...), which do not bypass bot checks.
+    """
     cookies_path = os.environ.get("COOKIES_PATH")
-    return bool(cookies_path and os.path.isfile(cookies_path))
+    if not cookies_path or not os.path.isfile(cookies_path):
+        return False, False
+
+    has_login_info = False
+    has_sapisid = False
+    try:
+        with open(cookies_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.rstrip("\r\n")
+                if not line or (line.startswith("#") and not line.startswith("#HttpOnly_")):
+                    continue
+                parts = line.split("\t")
+                if len(parts) < 7:
+                    continue
+                name = parts[5]
+                if name == "LOGIN_INFO":
+                    has_login_info = True
+                elif name in ("SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID"):
+                    has_sapisid = True
+    except OSError:
+        return True, False
+
+    return True, has_login_info and has_sapisid
+
+
+def cookies_configured() -> bool:
+    exists, _ = cookie_file_status()
+    return exists
 
 
 def get_cookies_opts(dest_dir: str | None = None) -> dict:
@@ -219,13 +259,20 @@ def get_cookies_opts(dest_dir: str | None = None) -> dict:
     """
     global _cookie_logged
     cookies_path = os.environ.get("COOKIES_PATH")
-    exists = bool(cookies_path and os.path.isfile(cookies_path))
+    exists, logged_in = cookie_file_status()
 
     if not _cookie_logged:
         with _cookie_log_lock:
             if not _cookie_logged:
                 if exists:
-                    print(f"[cookies] using cookie file: {cookies_path}", flush=True)
+                    state = "login cookies: yes" if logged_in else "login cookies: NO"
+                    print(f"[cookies] using cookie file: {cookies_path} ({state})", flush=True)
+                    if not logged_in:
+                        print(
+                            "[cookies] warning: LOGIN_INFO / SAPISID not found. "
+                            "Export cookies while signed in to YouTube.",
+                            flush=True,
+                        )
                 else:
                     print(f"[cookies] cookie file not found (COOKIES_PATH={cookies_path!r})", flush=True)
                 _cookie_logged = True
@@ -293,6 +340,22 @@ class _QuietLogger:
 
     def error(self, msg):
         pass
+
+
+def get_ffmpeg_opts() -> dict:
+    """Use a bundled ffmpeg when the system has none (e.g. local Windows runs)."""
+    env_path = (os.environ.get("FFMPEG_LOCATION") or "").strip()
+    if env_path:
+        return {"ffmpeg_location": env_path}
+    try:
+        import imageio_ffmpeg
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return {}
+    if exe and os.path.isfile(exe):
+        return {"ffmpeg_location": exe}
+    return {}
 
 
 def get_active_job_count() -> int:
@@ -430,6 +493,7 @@ def build_ydl_opts(job_id: str, mode: str, job_dir: str, client: str | None = No
 
     opts.update(get_cookies_opts(job_dir))
     opts.update(get_youtube_opts(client))
+    opts.update(get_ffmpeg_opts())
     return opts
 
 
@@ -825,4 +889,9 @@ start_background_workers()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8000"))
-    app.run(host="0.0.0.0", port=port, threaded=True)
+    host = os.environ.get("HOST", "0.0.0.0")
+    if os.environ.get("OPEN_BROWSER") == "1":
+        import webbrowser
+
+        threading.Timer(1.5, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
+    app.run(host=host, port=port, threaded=True)

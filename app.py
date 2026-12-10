@@ -146,7 +146,8 @@ def friendly_error_message(exc: Exception) -> str:
             return (
                 "YouTube側のBOT確認でブロックされました。Cookieは読み込まれていますが、"
                 "RenderのIPアドレスが原因の可能性があります。"
-                "環境変数 YTDLP_PLAYER_CLIENT に web_safari などを設定して再デプロイすると改善する場合があります。"
+                "環境変数 YTDLP_PLAYER_CLIENT を削除（未設定）にして再デプロイし、"
+                "それでも改善しない場合は android_vr などを試してください。"
             )
         return (
             "Cookieが読み込まれていません。Renderの Secret Files に cookies.txt を追加し、"
@@ -164,7 +165,11 @@ def friendly_error_message(exc: Exception) -> str:
         ("copyright", "著作権上の理由により利用できない動画です。"),
         ("removed by the uploader", "投稿者により削除された動画です。"),
         ("account associated with this video has been terminated", "この動画のアカウントは停止されています。"),
-        ("requested format is not available", "指定された形式が利用できませんでした。別の動画でお試しください。"),
+        (
+            "requested format is not available",
+            "指定された形式が利用できませんでした。しばらくしてから再試行するか、別の動画でお試しください。"
+            "YTDLP_PLAYER_CLIENT を設定している場合は削除すると改善する場合があります。",
+        ),
         ("http error 429", "YouTube から制限されています（429）。時間をおいて再試行してください。"),
         ("too many requests", "リクエストが多すぎます。時間をおいて再試行してください。"),
         ("network is unreachable", "ネットワークエラーが発生しました。"),
@@ -250,11 +255,44 @@ def get_cookies_opts(dest_dir: str | None = None) -> dict:
     return {"cookiefile": writable_path}
 
 
-def get_youtube_opts() -> dict:
+DEFAULT_CLIENT_VALUES = {"", "default", "auto", "none", "-"}
+
+
+def get_configured_client() -> str:
     client = (os.environ.get("YTDLP_PLAYER_CLIENT") or "").strip()
-    if not client:
+    if client.lower() in DEFAULT_CLIENT_VALUES:
+        return ""
+    return client
+
+
+def get_youtube_opts(client: str | None = None) -> dict:
+    if client is None:
+        client = get_configured_client()
+    client = (client or "").strip()
+    if client.lower() in DEFAULT_CLIENT_VALUES:
         return {}
     return {"extractor_args": {"youtube": {"player_client": [client]}}}
+
+
+def is_format_unavailable(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return "requested format is not available" in low or "no video formats found" in low
+
+
+class _QuietLogger:
+    """Suppress yt-dlp console output while probing formats."""
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        pass
 
 
 def get_active_job_count() -> int:
@@ -352,7 +390,7 @@ def find_downloaded_file(job_dir: str, prepared_filename: str | None, preferred_
     return max(files, key=os.path.getsize)
 
 
-def build_ydl_opts(job_id: str, mode: str, job_dir: str) -> dict:
+def build_ydl_opts(job_id: str, mode: str, job_dir: str, client: str | None = None) -> dict:
     # restrictfilenames を有効化し、タイトルは 120 文字で切る
     outtmpl = os.path.join(job_dir, "%(title).120s [%(id)s].%(ext)s")
     opts = {
@@ -384,30 +422,54 @@ def build_ydl_opts(job_id: str, mode: str, job_dir: str) -> dict:
     else:
         opts.update(
             {
-                "format": "bv*[height<=1080]+ba/b[height<=1080]",
+                "format": "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b/best",
                 "merge_output_format": "mp4",
                 "final_ext": "mp4",
             }
         )
 
     opts.update(get_cookies_opts(job_dir))
-    opts.update(get_youtube_opts())
+    opts.update(get_youtube_opts(client))
     return opts
 
 
-def fetch_preview_info(url: str, cookie_dir: str | None = None) -> dict:
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "skip_download": True,
-    }
+def fetch_preview_info(url: str, cookie_dir: str | None = None, client: str | None = None) -> dict:
+    if client is None:
+        client = get_configured_client()
+
     cookie_opts = get_cookies_opts(cookie_dir)
-    ydl_opts.update(cookie_opts)
-    ydl_opts.update(get_youtube_opts())
+    attempts = [client]
+    if client:
+        # Some player clients (e.g. web_safari) can return storyboards only.
+        # Fall back to yt-dlp's default client selection instead of failing.
+        attempts.append("")
+
+    info = None
+    client_used = client
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
+        for index, current in enumerate(attempts):
+            ydl_opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "skip_download": True,
+                "logger": _QuietLogger(),
+            }
+            ydl_opts.update(cookie_opts)
+            ydl_opts.update(get_youtube_opts(current))
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                client_used = current
+                break
+            except Exception as exc:
+                if index == 0 and client and is_format_unavailable(exc):
+                    print(
+                        f"[ytdlp] player_client={client!r} returned no usable formats; retrying with default",
+                        flush=True,
+                    )
+                    continue
+                raise
     finally:
         if not cookie_dir:
             cookie_path = cookie_opts.get("cookiefile")
@@ -429,6 +491,7 @@ def fetch_preview_info(url: str, cookie_dir: str | None = None) -> dict:
         "uploader": info.get("uploader") or info.get("channel") or "",
         "filesize_approx": info.get("filesize_approx"),
         "is_live": bool(info.get("is_live")),
+        "client_used": client_used,
     }
 
 
@@ -473,7 +536,7 @@ def run_download(job_id: str, url: str, mode: str) -> None:
             job["thumbnail"] = preview.get("thumbnail") or ""
             job["msg"] = "ダウンロードを開始しています..."
 
-        ydl_opts = build_ydl_opts(job_id, mode, job_dir)
+        ydl_opts = build_ydl_opts(job_id, mode, job_dir, client=preview.get("client_used", ""))
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             with jobs_lock:
                 job = jobs.get(job_id)

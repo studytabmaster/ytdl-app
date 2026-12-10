@@ -180,6 +180,12 @@ def friendly_error_message(exc: Exception) -> str:
             "環境変数 YTDLP_PROXY に住宅用プロキシを設定するか、ローカル実行に切り替えてください。",
         ),
         (
+            "the page needs to be reloaded",
+            "YouTubeのプレイヤー応答を処理できませんでした。使用中のクライアント（tv など）で"
+            "JS署名の検証に失敗しています。YTDLP_PLAYER_CLIENT を削除して再デプロイしてください。"
+            "改善しない場合は yt-dlp と yt-dlp-ejs を最新版に更新してください。",
+        ),
+        (
             "http error 403",
             "YouTubeがアクセスを拒否しました（403）。RenderのIPアドレスがブロックされている可能性があります。"
             "環境変数 YTDLP_PROXY に住宅用プロキシを設定してください。",
@@ -348,9 +354,23 @@ def get_youtube_opts(client: str | None = None) -> dict:
     if client is None:
         client = get_configured_client()
     client = (client or "").strip()
-    if client.lower() in DEFAULT_CLIENT_VALUES:
-        return {}
-    return {"extractor_args": {"youtube": {"player_client": [client]}}}
+    youtube_args = {"formats": ["missing_pot"]}
+    if client.lower() not in DEFAULT_CLIENT_VALUES:
+        youtube_args["player_client"] = [client]
+    return {"extractor_args": {"youtube": youtube_args}}
+
+
+def get_js_opts() -> dict:
+    """Enable Deno for JS challenges and allow the EJS remote fallback.
+
+    yt-dlp-ejs is installed via requirements.txt, so normally the bundled
+    solver is used. Allowing ejs:github lets yt-dlp fetch a newer solver when
+    YouTube changes its player JavaScript before the package is updated.
+    """
+    return {
+        "js_runtimes": {"deno": {}},
+        "remote_components": ["ejs:github"],
+    }
 
 
 def is_format_unavailable(exc: Exception) -> bool:
@@ -363,6 +383,7 @@ def should_retry_with_default(exc: Exception) -> bool:
     return (
         is_format_unavailable(exc)
         or "failed to extract any player response" in low
+        or "the page needs to be reloaded" in low
         or "sign in to confirm" in low
         or "http error 403" in low
     )
@@ -552,6 +573,7 @@ def build_ydl_opts(job_id: str, mode: str, job_dir: str, client: str | None = No
 
     opts.update(get_cookies_opts(job_dir))
     opts.update(get_youtube_opts(client))
+    opts.update(get_js_opts())
     opts.update(get_ffmpeg_opts())
     opts.update(get_proxy_opts())
     return opts
@@ -583,6 +605,7 @@ def fetch_preview_info(url: str, cookie_dir: str | None = None, client: str | No
             ydl_opts.update(cookie_opts)
             ydl_opts.update(proxy_opts)
             ydl_opts.update(get_youtube_opts(current))
+            ydl_opts.update(get_js_opts())
             try:
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(url, download=False)

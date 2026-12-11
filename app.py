@@ -369,8 +369,12 @@ COOKIE_UNSUPPORTED_CLIENTS = {
 # 失敗したら別系統のクライアントへ自動で切り替える。
 # visionos / android_vr は PO Token 不要で、データセンター IP でも形式が
 # 返りやすい（Cookie 非対応のため年齢制限などには使えないが、通常動画は可）。
-# web_embedded / mweb / web_safari は PO Token 前提の Web 系フォールバック。
-DEFAULT_FALLBACK_CLIENTS = ["visionos", "android_vr", "web_embedded", "mweb", "web_safari"]
+# web_embedded は PO Token 不要の Web 系フォールバック。
+# "mweb,tv,web_safari" は yt-dlp 公式 PO Token ガイド推奨の組み合わせ
+# （mweb に PO Token を供給しつつ tv/web_safari の HLS 形式も拾う）で、
+# 単独クライアントが LOGIN_REQUIRED で弾かれるケースの対策として
+# bgutil の Issue #253 でも成功が報告されている。
+DEFAULT_FALLBACK_CLIENTS = ["visionos", "android_vr", "web_embedded", "mweb,tv,web_safari", "mweb"]
 
 
 def env_list(name: str, default: list[str]) -> list[str]:
@@ -486,7 +490,9 @@ def get_js_opts() -> dict:
     YouTube changes its player JavaScript before the package is updated.
     """
     return {
-        "js_runtimes": {"deno": {}},
+        # deno is bundled in Docker; node is a harmless fallback for local runs
+        # where deno is not installed (yt-dlp uses whichever is available).
+        "js_runtimes": {"deno": {}, "node": {}},
         "remote_components": ["ejs:github"],
     }
 

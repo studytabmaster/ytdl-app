@@ -403,6 +403,51 @@ def get_configured_client() -> str:
     return ",".join(clients)
 
 
+def _pot_provider_enabled() -> bool:
+    value = (os.environ.get("YTDLP_POT_PROVIDER") or "auto").strip().lower()
+    return value not in ("off", "none", "disable", "disabled", "0", "false")
+
+
+def _bgutil_plugin_installed() -> bool:
+    try:
+        return importlib.metadata.version("bgutil-ytdlp-pot-provider") is not None
+    except Exception:
+        return False
+
+
+def _bgutil_server_home() -> str | None:
+    """Return the bgutil server dir (script provider) when it is present."""
+    candidates = []
+    configured = (os.environ.get("BGUTIL_SERVER_HOME") or "").strip()
+    if configured:
+        candidates.append(configured)
+    candidates.append("/opt/bgutil-ytdlp-pot-provider/server")
+    candidates.append(os.path.expanduser("~/bgutil-ytdlp-pot-provider/server"))
+    for candidate in candidates:
+        if os.path.isfile(os.path.join(candidate, "src", "generate_once.ts")):
+            return candidate
+    return None
+
+
+def get_pot_extractor_args() -> dict:
+    """PO Token provider args for datacenter IPs (Render etc.).
+
+    YouTube requires a PO Token for the `web` client from flagged IPs; without
+    one every client either fails the bot check or returns formats that 403.
+    The bgutil plugin (requirements.txt) generates tokens via the Deno script
+    in BGUTIL_SERVER_HOME (installed in the Docker image), or via an optional
+    HTTP server at BGUTIL_HTTP_URL.
+    """
+    if not _pot_provider_enabled() or not _bgutil_plugin_installed():
+        return {}
+    args: dict = {}
+    if server_home := _bgutil_server_home():
+        args["youtubepot-bgutilscript"] = {"server_home": [server_home]}
+    if http_url := (os.environ.get("BGUTIL_HTTP_URL") or "").strip():
+        args["youtubepot-bgutilhttp"] = {"base_url": [http_url]}
+    return args
+
+
 def get_youtube_opts(client: str | None = None) -> dict:
     if client is None:
         client = get_configured_client()
@@ -410,7 +455,9 @@ def get_youtube_opts(client: str | None = None) -> dict:
     youtube_args = {"formats": ["missing_pot"]}
     if clients:
         youtube_args["player_client"] = clients
-    return {"extractor_args": {"youtube": youtube_args}}
+    extractor_args = {"youtube": youtube_args}
+    extractor_args.update(get_pot_extractor_args())
+    return {"extractor_args": extractor_args}
 
 
 def get_client_attempts() -> list[str]:
@@ -765,11 +812,21 @@ def build_ydl_opts(
     return opts
 
 
+def _set_job_msg(job_id: str | None, msg: str) -> None:
+    if not job_id:
+        return
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if job and job.get("status") in ("queued", "running"):
+            job["msg"] = msg
+
+
 def fetch_preview_info(
     url: str,
     cookie_dir: str | None = None,
     client: str | None = None,
     use_cache: bool = True,
+    job_id: str | None = None,
 ) -> dict:
     if use_cache:
         cached = get_cached_preview(url)
@@ -792,6 +849,11 @@ def fetch_preview_info(
     client_used = attempts[0] if attempts else ""
     try:
         for index, current in enumerate(attempts):
+            label = current or "default"
+            _set_job_msg(
+                job_id,
+                f"動画情報を確認しています...（{label} / {index + 1}/{len(attempts)}）",
+            )
             ydl_opts = {
                 "quiet": True,
                 "no_warnings": True,
@@ -893,7 +955,7 @@ def run_download(
             preview = dict(cached_entry["data"])
             print("[preview] cache hit; skipping metadata extraction", flush=True)
         else:
-            preview = fetch_preview_info(url, job_dir)
+            preview = fetch_preview_info(url, job_dir, job_id=job_id)
             cached_entry = get_cached_preview(url)
         duration = preview.get("duration")
         if duration and duration > MAX_DURATION_SECONDS:
@@ -1117,6 +1179,12 @@ def api_diagnostics():
             "ytdlp_version": getattr(yt_dlp.version, "__version__", None),
             "ejs_version": package_version("yt-dlp-ejs"),
             "pot_provider_version": package_version("bgutil-ytdlp-pot-provider"),
+            "pot_provider": {
+                "enabled": _pot_provider_enabled(),
+                "plugin_installed": _bgutil_plugin_installed(),
+                "script_server_home": _bgutil_server_home(),
+                "http_url_configured": bool((os.environ.get("BGUTIL_HTTP_URL") or "").strip()),
+            },
             "deno": deno_path,
             "js_runtimes": {"deno": bool(deno_path)},
             "cookies": {

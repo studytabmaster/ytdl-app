@@ -23,6 +23,7 @@ RUN apt-get update \
 RUN git clone --depth 1 --branch 2.0.2 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /opt/bgutil-ytdlp-pot-provider \
     && cd /opt/bgutil-ytdlp-pot-provider/server \
     && deno install --allow-scripts=npm:canvas --frozen \
+    && deno cache --frozen src/generate_once.ts \
     && apt-get purge -y git \
     && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/*

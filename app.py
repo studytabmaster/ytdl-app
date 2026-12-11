@@ -2,9 +2,11 @@ import glob
 import importlib.metadata
 import io
 import ipaddress
+import json
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -364,9 +366,11 @@ COOKIE_UNSUPPORTED_CLIENTS = {
 }
 
 # データセンター IP（Render など）は BOT 判定されやすいため、既定クライアントで
-# 失敗したら Cookie 対応クライアントへ自動で切り替える。
-# web_embedded は PO Token 不要で、埋め込み可能な動画の多くを取得できる。
-DEFAULT_FALLBACK_CLIENTS = ["web_embedded", "mweb", "web_safari"]
+# 失敗したら別系統のクライアントへ自動で切り替える。
+# visionos / android_vr は PO Token 不要で、データセンター IP でも形式が
+# 返りやすい（Cookie 非対応のため年齢制限などには使えないが、通常動画は可）。
+# web_embedded / mweb / web_safari は PO Token 前提の Web 系フォールバック。
+DEFAULT_FALLBACK_CLIENTS = ["visionos", "android_vr", "web_embedded", "mweb", "web_safari"]
 
 
 def env_list(name: str, default: list[str]) -> list[str]:
@@ -377,7 +381,7 @@ def env_list(name: str, default: list[str]) -> list[str]:
 
 
 FALLBACK_CLIENTS = env_list("YTDLP_FALLBACK_CLIENTS", DEFAULT_FALLBACK_CLIENTS)
-MAX_CLIENT_ATTEMPTS = env_int("YTDLP_MAX_CLIENT_ATTEMPTS", 4, 1, 8)
+MAX_CLIENT_ATTEMPTS = env_int("YTDLP_MAX_CLIENT_ATTEMPTS", 6, 1, 8)
 
 
 def split_clients(value: str | None) -> list[str]:
@@ -500,6 +504,11 @@ def should_retry_with_default(exc: Exception) -> bool:
         or "the page needs to be reloaded" in low
         or "sign in to confirm" in low
         or "http error 403" in low
+        # e.g. POT script (deno) timeouts on slow CPUs: try the next client
+        # instead of aborting the whole extraction.
+        or "timed out" in low
+        or "timeoutexpired" in low
+        or "timeout" in low
     )
 
 
@@ -513,10 +522,12 @@ class _QuietLogger:
         pass
 
     def warning(self, msg):
-        pass
+        # Forward warnings (e.g. PO Token provider failures) to the server log
+        # so Render logs show why extraction failed; debug/info stay suppressed.
+        print(f"[ytdlp] {msg}", flush=True)
 
     def error(self, msg):
-        pass
+        print(f"[ytdlp] ERROR: {msg}", flush=True)
 
 
 def get_ffmpeg_opts() -> dict:
@@ -1163,6 +1174,72 @@ def package_version(name: str) -> str | None:
         return None
 
 
+def run_pot_self_test() -> dict:
+    """Run the bgutil generation script once and report only non-secret results.
+
+    The token itself is never returned; only presence/length and a truncated
+    stderr tail (errors) are reported, for Render troubleshooting.
+    """
+    deno = shutil.which("deno")
+    if not deno:
+        return {"ok": False, "error": "deno not found"}
+    server_home = _bgutil_server_home()
+    if not server_home:
+        return {"ok": False, "error": "bgutil script not found", "script_server_home": None}
+
+    node_modules = os.path.join(server_home, "node_modules")
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    home_dir = os.environ.get("HOME") or os.environ.get("USERPROFILE")
+    if xdg_cache:
+        cache_dir = os.path.join(xdg_cache, "bgutil-ytdlp-pot-provider")
+    elif home_dir:
+        cache_dir = os.path.join(home_dir, ".cache", "bgutil-ytdlp-pot-provider")
+    else:
+        cache_dir = server_home
+
+    env = os.environ.copy()
+    env.update({"DENO_NO_PROMPT": "1", "DENO_NO_UPDATE_CHECK": "1", "FORCE_COLOR": "false"})
+    cmd = [
+        deno,
+        "run",
+        "--allow-env",
+        "--allow-net",
+        f"--allow-ffi={node_modules}",
+        f"--allow-write={cache_dir}",
+        f"--allow-read={cache_dir},{node_modules}",
+        os.path.join(server_home, "src", "generate_once.ts"),
+        "-c",
+        "diagnostics-test",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90, env=env)
+    except subprocess.TimeoutExpired as exc:
+        stderr_tail = (exc.stderr or b"").decode("utf-8", "replace")[-1500:] if isinstance(exc.stderr, bytes) else str(exc.stderr or "")[-1500:]
+        return {"ok": False, "error": "timeout after 90s", "stderr_tail": stderr_tail}
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    token_length = 0
+    has_token = False
+    lines = [line for line in (proc.stdout or "").strip().splitlines() if line.strip()]
+    if lines:
+        try:
+            data = json.loads(lines[-1])
+            token = data.get("poToken") or ""
+            has_token = bool(token)
+            token_length = len(token)
+        except Exception:
+            pass
+    return {
+        "ok": bool(proc.returncode == 0 and has_token),
+        "exit_code": proc.returncode,
+        "has_token": has_token,
+        "token_length": token_length,
+        "script_server_home": server_home,
+        "stderr_tail": (proc.stderr or "")[-1500:],
+    }
+
+
 @app.get("/api/diagnostics")
 def api_diagnostics():
     """Expose non-secret environment details for BOT / format troubleshooting."""
@@ -1173,7 +1250,7 @@ def api_diagnostics():
     exists, logged_in = cookie_file_status()
     proxy = (os.environ.get("YTDLP_PROXY") or "").strip()
     deno_path = shutil.which("deno")
-    return jsonify(
+    response = jsonify(
         {
             "ok": True,
             "ytdlp_version": getattr(yt_dlp.version, "__version__", None),
@@ -1207,6 +1284,12 @@ def api_diagnostics():
             },
         }
     )
+    if request.args.get("test_pot") in ("1", "true", "yes"):
+        payload = response.get_json() or {}
+        payload["pot_test"] = run_pot_self_test()
+        response.set_data(json.dumps(payload))
+        response.mimetype = "application/json"
+    return response
 
 
 @app.post("/api/preview")
